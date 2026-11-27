@@ -76,28 +76,47 @@ struct MDBlock: Identifiable, Hashable {
     let id: String
     let kind: Kind
     var line: Int = 0
+    var endLine: Int = 0
 }
 
 // MARK: - Parser
 
 enum MarkdownParser {
-    static func parse(_ source: String) -> [MDBlock] {
-        var parser = BlockParser(source: stripFrontmatter(source))
+    private static let allowedExternalSchemes: Set<String> = ["http", "https", "mailto"]
+
+    static func isSafeExternalURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else { return false }
+        return allowedExternalSchemes.contains(scheme)
+    }
+
+    static func parse(_ source: String, stripFrontmatter shouldStrip: Bool = true) -> [MDBlock] {
+        let stripped = shouldStrip ? stripFrontmatterWithOffset(source) : (body: source, lineOffset: 0)
+        var parser = BlockParser(source: stripped.body, lineOffset: stripped.lineOffset)
         return parser.parse()
     }
 
     static func stripFrontmatter(_ source: String) -> String {
-        let lines = source.components(separatedBy: "\n")
-        guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else { return source }
-        if let end = lines.dropFirst().firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" }) {
-            return lines.dropFirst(end + 1).joined(separator: "\n")
+        stripFrontmatterWithOffset(source).body
+    }
+
+    private static func stripFrontmatterWithOffset(_ source: String) -> (body: String, lineOffset: Int) {
+        var normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
+        if normalized.hasPrefix("\u{FEFF}") { normalized.removeFirst() }
+        let lines = normalized.components(separatedBy: "\n")
+        guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else { return (source, 0) }
+        if let end = lines.dropFirst().firstIndex(where: {
+            let t = $0.trimmingCharacters(in: .whitespaces)
+            return t == "---" || t == "..."
+        }), NoteCodec.isYamlFrontmatterBlock(lines[1..<end]) {
+            return (lines.dropFirst(end + 1).joined(separator: "\n"), end + 1)
         }
-        return source
+        return (source, 0)
     }
 
     static func outline(_ source: String) -> [OutlineHeading] {
         var headings: [OutlineHeading] = []
-        let lines = stripFrontmatter(source).components(separatedBy: "\n")
+        let stripped = stripFrontmatterWithOffset(source)
+        let lines = stripped.body.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var inFence = false
         for (index, raw) in lines.enumerated() {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -107,10 +126,11 @@ enum MarkdownParser {
             }
             if inFence { continue }
             if let match = headingMatch(line) {
-                headings.append(OutlineHeading(id: "h-\(index)-\(match.level)",
+                let actualLine = index + stripped.lineOffset
+                headings.append(OutlineHeading(id: "h-\(actualLine)-\(match.level)",
                                                level: match.level,
                                                title: inlinePlain(parseInline(match.text)).trimmingCharacters(in: .whitespaces),
-                                               line: index))
+                                               line: actualLine))
             }
         }
         return headings
@@ -250,12 +270,14 @@ enum MarkdownParser {
 
 private struct BlockParser {
     let lines: [String]
+    let lineOffset: Int
     var index: Int = 0
     var counter: Int = 0
     var blockStart: Int = 0
 
-    init(source: String) {
+    init(source: String, lineOffset: Int = 0) {
         self.lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        self.lineOffset = lineOffset
     }
 
     mutating func parse() -> [MDBlock] {
@@ -277,7 +299,7 @@ private struct BlockParser {
             if let heading = MarkdownParser.headingMatch(line) {
                 let headingLine = index
                 index += 1
-                blocks.append(make(.heading(level: heading.level, content: MarkdownParser.parseInline(heading.text), line: headingLine)))
+                blocks.append(make(.heading(level: heading.level, content: MarkdownParser.parseInline(heading.text), line: headingLine + lineOffset)))
                 continue
             }
             if isDivider(line) {
@@ -309,7 +331,9 @@ private struct BlockParser {
 
     private mutating func make(_ kind: MDBlock.Kind) -> MDBlock {
         counter += 1
-        return MDBlock(id: "b-\(index)-\(counter)", kind: kind, line: blockStart)
+        let startLine = blockStart + lineOffset
+        let lastLine = max(blockStart, index - 1) + lineOffset
+        return MDBlock(id: "b-\(startLine)-\(counter)", kind: kind, line: startLine, endLine: lastLine)
     }
 
     private func isDivider(_ line: String) -> Bool {
@@ -497,7 +521,7 @@ private struct BlockParser {
             if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") {
                 let checked = !trimmed.hasPrefix("- [ ] ")
                 text = String(trimmed.dropFirst(6))
-                marker = .todo(checked: checked, line: index)
+                marker = .todo(checked: checked, line: index + lineOffset)
             } else if let dot = trimmed.firstIndex(of: "."), trimmed[..<dot].allSatisfy(\.isNumber) {
                 let number = String(trimmed[..<dot])
                 text = String(trimmed[trimmed.index(after: dot)...]).trimmingCharacters(in: .whitespaces)

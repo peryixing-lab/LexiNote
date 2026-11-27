@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import SwiftUI
 import AppKit
 
@@ -236,10 +237,22 @@ final class PluginManager: ObservableObject {
 
     private func finishInstall(entries: [ZipExtractedEntry]) async throws -> PluginRecord {
         let manifest = try PluginManifestService.parseAndValidate(entries: entries)
+        let newFingerprint = packageFingerprint(entries: entries)
+        let existingIdx = records.firstIndex(where: { $0.manifest.id == manifest.id })
+        let changedPackage = existingIdx != nil && (existingPackageFingerprint(pluginId: manifest.id) != newFingerprint)
+
+        if changedPackage {
+            await teardownSession(pluginId: manifest.id)
+            enabledIDs.remove(manifest.id)
+            storage.clearWorkspaceTrustForPlugin(pluginId: manifest.id)
+            storage.clearAiConfig(pluginId: manifest.id)
+            permissionRevision &+= 1
+        }
+
         try storage.installFiles(pluginId: manifest.id, entries: entries)
 
         let now = Date()
-        let wasRunning = enabledIDs.contains(manifest.id)
+        let wasRunning = !changedPackage && enabledIDs.contains(manifest.id)
         let record: PluginRecord
         if let idx = records.firstIndex(where: { $0.manifest.id == manifest.id }) {
             let existing = records[idx]
@@ -265,6 +278,9 @@ final class PluginManager: ObservableObject {
         storage.saveRegistry(records)
         lastStatusMessage = "已安装插件：\(manifest.name) (\(manifest.version))"
         appendLog(pluginId: manifest.id, level: "info", message: "已安装 \(manifest.kind.label) v\(manifest.version)")
+        if changedPackage {
+            appendLog(pluginId: manifest.id, level: "warn", message: "检测到同名插件包内容变更，已重置该插件的全部权限授权与 AI 密钥，请重新审查后启用")
+        }
 
         if wasRunning {
             await bootPlugin(pluginId: manifest.id)
@@ -393,7 +409,26 @@ final class PluginManager: ObservableObject {
             self.appendLog(pluginId: pluginId, level: "error", message: reason)
         }
 
-        let settingsJson = encodeSettingsJson(pluginId: pluginId)
+        let activeCapSet = Set(activeCaps)
+        let settingsJson = activeCapSet.contains(PluginCapability.pluginStorage.rawValue)
+            ? encodeSettingsJson(pluginId: pluginId)
+            : "{}"
+        let filesJson = activeCapSet.contains(PluginCapability.vaultRead.rawValue)
+            ? LexiVaultBridge.filesListJson(model: model)
+            : "[]"
+        let activeFileJson = (activeCapSet.contains(PluginCapability.workspaceViews.rawValue) ||
+                              activeCapSet.contains(PluginCapability.vaultRead.rawValue))
+            ? LexiVaultBridge.activeFileJson(model: model)
+            : "null"
+        let editorJson = activeCapSet.contains(PluginCapability.editorRead.rawValue)
+            ? LexiEditorBridge.shared.snapshotJson(model: model)
+            : "null"
+        let dataJson = activeCapSet.contains(PluginCapability.pluginStorage.rawValue)
+            ? Self.sanitizedBootDataJson(
+                pluginId: pluginId,
+                raw: storage.loadPluginDataJsonString(workspaceID: workspaceID, pluginId: pluginId)
+            )
+            : "{}"
         let bootPayload = PluginRuntimeBoot(
             pluginId: pluginId,
             kind: rec.manifest.kind.rawValue,
@@ -401,14 +436,11 @@ final class PluginManager: ObservableObject {
             capabilities: activeCaps,
             vaultId: model.activeVaultID,
             manifestJson: rec.manifest.rawJson,
-            filesJson: LexiVaultBridge.filesListJson(model: model),
-            activeFileJson: LexiVaultBridge.activeFileJson(model: model),
-            editorJson: LexiEditorBridge.shared.snapshotJson(model: model),
+            filesJson: filesJson,
+            activeFileJson: activeFileJson,
+            editorJson: editorJson,
             settingsJson: settingsJson,
-            dataJson: Self.sanitizedBootDataJson(
-                pluginId: pluginId,
-                raw: storage.loadPluginDataJsonString(workspaceID: workspaceID, pluginId: pluginId)
-            ),
+            dataJson: dataJson,
             sourceCode: sourceCode,
             sourceName: rec.manifest.main,
             stylesCss: stylesCss,
@@ -595,7 +627,16 @@ final class PluginManager: ObservableObject {
             return
         }
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let json = String(data: data, encoding: .utf8) else { return }
+              let fullJson = String(data: data, encoding: .utf8) else { return }
+        let redactedJson: String?
+        if name == "workspace.active-file-changed", payload["editor"] != nil {
+            var redactedPayload = payload
+            redactedPayload.removeValue(forKey: "editor")
+            redactedJson = (try? JSONSerialization.data(withJSONObject: redactedPayload))
+                .flatMap { String(data: $0, encoding: .utf8) }
+        } else {
+            redactedJson = nil
+        }
         let required = PluginCapability.requiredCapability(forEvent: name)
         eventSeq &+= 1
         let seq = eventSeq
@@ -605,7 +646,13 @@ final class PluginManager: ObservableObject {
             if !required.isEmpty && !hasGrantedCapability(pluginId: pluginId, capability: required) {
                 continue
             }
-            let event = PluginRpcEvent(pluginId: pluginId, event: name, seq: seq, payload: json)
+            let eventPayloadJson: String
+            if let redactedJson, !hasGrantedCapability(pluginId: pluginId, capability: PluginCapability.editorRead.rawValue) {
+                eventPayloadJson = redactedJson
+            } else {
+                eventPayloadJson = fullJson
+            }
+            let event = PluginRpcEvent(pluginId: pluginId, event: name, seq: seq, payload: eventPayloadJson)
             Task { @MainActor in
                 await session.sendEvent(event)
             }
@@ -651,6 +698,27 @@ final class PluginManager: ObservableObject {
     }
 
     // MARK: - Internal Helpers
+
+    private func packageFingerprint(entries: [ZipExtractedEntry]) -> String {
+        var hasher = SHA256()
+        for entry in entries.sorted(by: { $0.relativePath < $1.relativePath }) {
+            hasher.update(data: Data(entry.relativePath.utf8))
+            hasher.update(data: Data([0]))
+            var len = UInt64(entry.data.count).littleEndian
+            withUnsafeBytes(of: &len) { hasher.update(bufferPointer: $0) }
+            hasher.update(data: entry.data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func existingPackageFingerprint(pluginId: String) -> String? {
+        let folder = storage.pluginFolder(pluginId: pluginId)
+        guard FileManager.default.fileExists(atPath: folder.path),
+              let entries = try? PluginZip.readEntries(fromDirectory: folder) else {
+            return nil
+        }
+        return packageFingerprint(entries: entries)
+    }
 
     private func updateRecordState(pluginId: String, state: PluginLifecycleState, error: String) {
         guard let idx = records.firstIndex(where: { $0.manifest.id == pluginId }) else { return }

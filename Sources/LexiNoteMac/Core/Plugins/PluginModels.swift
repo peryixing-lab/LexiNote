@@ -159,18 +159,28 @@ enum PluginCapability: String, CaseIterable, Codable, Identifiable {
     static func requiredCapability(for method: String) -> String {
         if method == "plugin.ping" || method == "events.on" || method == "events.off" { return "" }
         if method == "vault.listMarkdown" || method == "vault.getByPath" ||
-            method == "vault.getById" || method == "vault.readText" {
+            method == "vault.getById" || method == "vault.readText" ||
+            method == "mindmap.list" || method == "mindmap.get" ||
+            method == "canvas.list" || method == "canvas.get" {
             return vaultRead.rawValue
         }
-        if method.hasPrefix("vault.") { return vaultWrite.rawValue }
+        if method == "mindmap.create" || method == "mindmap.update" || method == "mindmap.delete" ||
+            method == "canvas.create" || method == "canvas.update" || method == "canvas.delete" ||
+            method.hasPrefix("vault.") {
+            return vaultWrite.rawValue
+        }
         if method == "metadata.get" { return notesMetadataRead.rawValue }
         if method == "workspace.activeFile" || method == "workspace.openFile" ||
-            method == "workspace.snapshot" {
+            method == "workspace.snapshot" || method == "mindmap.open" || method == "canvas.open" {
             return workspaceViews.rawValue
         }
         if method == "editor.active" { return editorRead.rawValue }
         if method == "editor.replaceSelection" || method == "editor.replaceAll" { return editorWrite.rawValue }
-        if method == "commands.register" || method == "commands.unregister" { return uiCommands.rawValue }
+        if method == "commands.register" || method == "commands.unregister" ||
+            method == "commands.listHost" || method == "commands.executeHost" ||
+            method == "settings.get" || method == "settings.set" {
+            return uiCommands.rawValue
+        }
         if method == "ui.notice" { return uiNotice.rawValue }
         if method == "ui.confirm" { return uiModal.rawValue }
         if method.hasPrefix("ai.") { return aiInference.rawValue }
@@ -378,6 +388,7 @@ struct PluginRuntimeBoot: Encodable {
     let `protocol` = PluginProtocol.version
     let pluginId: String
     let kind: String
+    let platform: String = "macos"
     let token: String
     let runtimeVersion = PluginProtocol.runtimeVersion
     let capabilities: [String]

@@ -12,12 +12,24 @@ enum PluginZip {
         guard FileManager.default.fileExists(atPath: zipURL.path) else {
             throw PluginHostError(PluginErrorCode.notFound, "找不到插件安装包：\(zipURL.lastPathComponent)")
         }
+        if let values = try? zipURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]) {
+            if values.isRegularFile == false {
+                throw PluginHostError(PluginErrorCode.installRejected, "请选择合法的 ZIP 文件")
+            }
+            if let fileSize = values.fileSize, fileSize > PluginLimits.maxZipTotalBytes {
+                throw PluginHostError(PluginErrorCode.installRejected, "插件包体积超出 32 MB 上限")
+            }
+        }
         let archiveData: Data
         do {
             archiveData = try Data(contentsOf: zipURL)
         } catch {
             throw PluginHostError(PluginErrorCode.io, "无法读取插件压缩包：\(error.localizedDescription)")
         }
+        return try readEntries(fromArchiveData: archiveData)
+    }
+
+    static func readEntries(fromArchiveData archiveData: Data) throws -> [ZipExtractedEntry] {
         guard archiveData.count <= PluginLimits.maxZipTotalBytes else {
             throw PluginHostError(PluginErrorCode.installRejected, "插件包体积超出 32 MB 上限")
         }
@@ -27,39 +39,54 @@ enum PluginZip {
             throw PluginHostError(PluginErrorCode.installRejected, "无效的 ZIP 压缩包：缺少目录尾标识")
         }
 
+        let diskEntries = Int(readUInt16LE(archiveData, at: eocdOffset + 8))
         let totalEntries = Int(readUInt16LE(archiveData, at: eocdOffset + 10))
+        let cdSize = Int(readUInt32LE(archiveData, at: eocdOffset + 12))
         let cdOffset = Int(readUInt32LE(archiveData, at: eocdOffset + 16))
+        guard diskEntries == totalEntries else {
+            throw PluginHostError(PluginErrorCode.installRejected, "不支持分卷 ZIP 压缩包")
+        }
         guard totalEntries > 0, totalEntries <= PluginLimits.maxZipFiles else {
             throw PluginHostError(PluginErrorCode.installRejected, "插件文件数量超出限制（最多 \(PluginLimits.maxZipFiles) 个）")
         }
-        guard cdOffset >= 0, cdOffset < archiveData.count else {
+        guard cdOffset >= 0, cdSize >= 0, cdOffset + cdSize <= eocdOffset else {
             throw PluginHostError(PluginErrorCode.installRejected, "ZIP 中央目录偏移无效")
         }
 
-        var rawEntries: [(name: String, method: UInt16, compressedSize: Int, uncompressedSize: Int, localHeaderOffset: Int, mode: UInt32)] = []
+        var rawEntries: [(name: String, nameData: Data, method: UInt16, crc32: UInt32, compressedSize: Int, uncompressedSize: Int, localHeaderOffset: Int, mode: UInt32)] = []
         var cursor = cdOffset
+        let cdEnd = cdOffset + cdSize
         for _ in 0..<totalEntries {
-            guard cursor + 46 <= archiveData.count,
+            guard cursor + 46 <= cdEnd,
                   readUInt32LE(archiveData, at: cursor) == 0x02014B50 else {
                 throw PluginHostError(PluginErrorCode.installRejected, "ZIP 中央目录格式损坏")
             }
             let method = readUInt16LE(archiveData, at: cursor + 10)
-            let compressedSize = Int(readUInt32LE(archiveData, at: cursor + 20))
-            let uncompressedSize = Int(readUInt32LE(archiveData, at: cursor + 24))
+            let entryCrc = readUInt32LE(archiveData, at: cursor + 16)
+            let rawCompressedSize = readUInt32LE(archiveData, at: cursor + 20)
+            let rawUncompressedSize = readUInt32LE(archiveData, at: cursor + 24)
+            let rawLocalOffset = readUInt32LE(archiveData, at: cursor + 42)
+            guard rawCompressedSize != 0xFFFFFFFF,
+                  rawUncompressedSize != 0xFFFFFFFF,
+                  rawLocalOffset != 0xFFFFFFFF else {
+                throw PluginHostError(PluginErrorCode.installRejected, "不支持 ZIP64 大文件标记")
+            }
+            let compressedSize = Int(rawCompressedSize)
+            let uncompressedSize = Int(rawUncompressedSize)
             let nameLen = Int(readUInt16LE(archiveData, at: cursor + 28))
             let extraLen = Int(readUInt16LE(archiveData, at: cursor + 30))
             let commentLen = Int(readUInt16LE(archiveData, at: cursor + 32))
             let externalAttr = readUInt32LE(archiveData, at: cursor + 38)
-            let localOffset = Int(readUInt32LE(archiveData, at: cursor + 42))
+            let localOffset = Int(rawLocalOffset)
 
             let nameStart = cursor + 46
             let nameEnd = nameStart + nameLen
-            guard nameEnd + extraLen + commentLen <= archiveData.count else {
+            guard nameLen > 0, nameEnd + extraLen + commentLen <= cdEnd else {
                 throw PluginHostError(PluginErrorCode.installRejected, "ZIP 目录条目越界")
             }
             let nameData = archiveData.subdata(in: nameStart..<nameEnd)
             let name = String(data: nameData, encoding: .utf8) ?? String(decoding: nameData, as: UTF8.self)
-            rawEntries.append((name, method, compressedSize, uncompressedSize, localOffset, externalAttr >> 16))
+            rawEntries.append((name, nameData, method, entryCrc, compressedSize, uncompressedSize, localOffset, externalAttr >> 16))
             cursor = nameEnd + extraLen + commentLen
         }
 
@@ -68,6 +95,7 @@ enum PluginZip {
         let stripPrefix = commonTopFolderPrefix(fileNames)
 
         var totalExtractedBytes = 0
+        var seenLowerPaths: Set<String> = []
         var results: [ZipExtractedEntry] = []
 
         for entry in rawEntries {
@@ -86,6 +114,9 @@ enum PluginZip {
             guard let cleanPath = sanitizeRelativePath(relative) else {
                 throw PluginHostError(PluginErrorCode.installRejected, "插件包含非法路径：\(entry.name)")
             }
+            guard seenLowerPaths.insert(cleanPath.lowercased()).inserted else {
+                throw PluginHostError(PluginErrorCode.installRejected, "插件包含冲突的重复路径：\(cleanPath)")
+            }
 
             guard entry.uncompressedSize >= 0, entry.uncompressedSize <= PluginLimits.maxFileBytes else {
                 throw PluginHostError(PluginErrorCode.installRejected, "文件「\(cleanPath)」超出 5 MB 单文件上限")
@@ -96,19 +127,35 @@ enum PluginZip {
             }
 
             let lh = entry.localHeaderOffset
-            guard lh + 30 <= archiveData.count,
+            guard lh + 30 <= cdOffset,
                   readUInt32LE(archiveData, at: lh) == 0x04034B50 else {
                 throw PluginHostError(PluginErrorCode.installRejected, "ZIP 本地文件头损坏：\(cleanPath)")
             }
+            let lhMethod = readUInt16LE(archiveData, at: lh + 8)
             let lhNameLen = Int(readUInt16LE(archiveData, at: lh + 26))
             let lhExtraLen = Int(readUInt16LE(archiveData, at: lh + 28))
-            let payloadStart = lh + 30 + lhNameLen + lhExtraLen
+            let lhNameStart = lh + 30
+            let lhNameEnd = lhNameStart + lhNameLen
+            guard lhNameEnd <= cdOffset else {
+                throw PluginHostError(PluginErrorCode.installRejected, "ZIP 本地文件名越界：\(cleanPath)")
+            }
+            let lhNameData = archiveData.subdata(in: lhNameStart..<lhNameEnd)
+            guard lhMethod == entry.method, lhNameData == entry.nameData else {
+                throw PluginHostError(PluginErrorCode.installRejected, "ZIP 目录条目与本地头不一致：\(cleanPath)")
+            }
+            let payloadStart = lhNameEnd + lhExtraLen
             let payloadEnd = payloadStart + entry.compressedSize
-            guard payloadStart >= 0, payloadEnd <= archiveData.count else {
+            guard payloadStart >= 0, payloadEnd <= cdOffset else {
                 throw PluginHostError(PluginErrorCode.installRejected, "ZIP 文件载荷越界：\(cleanPath)")
             }
             let compressedSlice = archiveData.subdata(in: payloadStart..<payloadEnd)
-            let inflated = try decompress(compressedSlice, method: entry.method, expectedSize: entry.uncompressedSize, fileName: cleanPath)
+            let inflated = try decompress(
+                compressedSlice,
+                method: entry.method,
+                expectedSize: entry.uncompressedSize,
+                expectedCrc32: entry.crc32,
+                fileName: cleanPath
+            )
             results.append(ZipExtractedEntry(relativePath: cleanPath, data: inflated))
         }
 
@@ -128,7 +175,8 @@ enum PluginZip {
             throw PluginHostError(PluginErrorCode.io, "无法遍历插件目录")
         }
 
-        let resolvedRoot = folderURL.standardizedFileURL.path
+        let resolvedRootURL = folderURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedRoot = resolvedRootURL.path.hasSuffix("/") ? resolvedRootURL.path : resolvedRootURL.path + "/"
         var results: [ZipExtractedEntry] = []
         var totalBytes = 0
         for case let url as URL in enumerator {
@@ -138,11 +186,11 @@ enum PluginZip {
             }
             guard values?.isRegularFile == true else { continue }
             if url.lastPathComponent == ".DS_Store" { continue }
-            let full = url.standardizedFileURL.path
-            guard full.hasPrefix(resolvedRoot + "/") else {
+            let full = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard full.hasPrefix(resolvedRoot) else {
                 throw PluginHostError(PluginErrorCode.installRejected, "插件目录包含越界路径")
             }
-            let rel = String(full.dropFirst(resolvedRoot.count + 1))
+            let rel = String(full.dropFirst(resolvedRoot.count))
             guard let clean = sanitizeRelativePath(rel) else {
                 throw PluginHostError(PluginErrorCode.installRejected, "包含非法文件路径：\(rel)")
             }
@@ -185,34 +233,66 @@ enum PluginZip {
         return ""
     }
 
-    private static func decompress(_ input: Data, method: UInt16, expectedSize: Int, fileName: String) throws -> Data {
+    private static func decompress(
+        _ input: Data,
+        method: UInt16,
+        expectedSize: Int,
+        expectedCrc32: UInt32,
+        fileName: String
+    ) throws -> Data {
+        let output: Data
         if method == 0 {
-            guard input.count == expectedSize || expectedSize == 0 else {
+            guard input.count == expectedSize else {
                 throw PluginHostError(PluginErrorCode.installRejected, "ZIP 条目大小校验失败：\(fileName)")
             }
-            return input
-        }
-        guard method == 8 else {
+            output = input
+        } else if method == 8 {
+            if expectedSize == 0 {
+                guard input.count <= 16 else {
+                    throw PluginHostError(PluginErrorCode.installRejected, "ZIP 条目解压长度校验失败：\(fileName)")
+                }
+                output = Data()
+            } else {
+                let cap = max(expectedSize + 1, 64)
+                var dst = Data(count: cap)
+                let decodedCount: Int = dst.withUnsafeMutableBytes { dstBuf in
+                    input.withUnsafeBytes { srcBuf in
+                        guard let dstPtr = dstBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let srcPtr = srcBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                            return 0
+                        }
+                        return compression_decode_buffer(dstPtr, cap, srcPtr, input.count, nil, COMPRESSION_ZLIB)
+                    }
+                }
+                guard decodedCount == expectedSize else {
+                    throw PluginHostError(PluginErrorCode.installRejected, "ZIP 条目解压大小与声明不符：\(fileName)")
+                }
+                dst.count = decodedCount
+                output = dst
+            }
+        } else {
             throw PluginHostError(PluginErrorCode.installRejected, "不支持的 ZIP 压缩算法（method=\(method)）：\(fileName)")
         }
-        if expectedSize == 0 { return Data() }
+        guard crc32(output) == expectedCrc32 else {
+            throw PluginHostError(PluginErrorCode.installRejected, "ZIP 条目 CRC-32 校验失败：\(fileName)")
+        }
+        return output
+    }
 
-        let cap = max(expectedSize, 64)
-        var dst = Data(count: cap)
-        let decodedCount: Int = dst.withUnsafeMutableBytes { dstBuf in
-            input.withUnsafeBytes { srcBuf in
-                guard let dstPtr = dstBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                      let srcPtr = srcBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                    return 0
-                }
-                return compression_decode_buffer(dstPtr, cap, srcPtr, input.count, nil, COMPRESSION_ZLIB)
-            }
+    private static let crc32Table: [UInt32] = (0..<256).map { idx in
+        var c = UInt32(idx)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
         }
-        guard decodedCount > 0 else {
-            throw PluginHostError(PluginErrorCode.installRejected, "无法解压 ZIP 条目：\(fileName)")
+        return c
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            crc = crc32Table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
         }
-        dst.count = decodedCount
-        return dst
+        return crc ^ 0xFFFFFFFF
     }
 
     private static func findEndOfCentralDirectory(in data: Data) -> Int {
@@ -221,7 +301,10 @@ enum PluginZip {
         var pos = data.count - 22
         while pos >= minOffset {
             if readUInt32LE(data, at: pos) == 0x06054B50 {
-                return pos
+                let commentLen = Int(readUInt16LE(data, at: pos + 20))
+                if pos + 22 + commentLen == data.count {
+                    return pos
+                }
             }
             pos -= 1
         }

@@ -10,6 +10,7 @@ struct NoteWorkspaceView: View {
     @Environment(\.lexiSnapshot) private var snapshotMode
 
     @StateObject private var editorController = EditorController()
+    @StateObject private var liveSession = LiveEditorSession()
     @State private var mode: EditorPresentation
     @State private var findVisible = false
     @State private var findText = ""
@@ -56,10 +57,11 @@ struct NoteWorkspaceView: View {
         }
         .onChange(of: model.pendingJump) { _, jump in
             guard let jump, jump.noteID == note.id else { return }
+            if mode == .live {
+                liveSession.finishEditing()
+            }
             jumpTarget = jump.headingID
             if mode == .source {
-                editorController.selectLine(jump.line)
-            } else if mode == .live {
                 editorController.selectLine(jump.line)
             }
             model.pendingJump = nil
@@ -77,21 +79,53 @@ struct NoteWorkspaceView: View {
         }
         .onAppear {
             LexiEditorBridge.shared.isCurrentNoteReading = (mode == .reading)
-            if note.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mode == .live {
-                mode = .source
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                    editorController.focus()
+            liveSession.lastDocumentText = currentNote.content
+            liveSession.noteTitle = currentNote.displayTitle
+            liveSession.showTitleHeader = settings.editorShowTitle
+            if mode == .live {
+                liveSession.bind(controller: editorController) { updated in
+                    model.updateNoteContent(note.id, content: updated)
+                }
+                if !snapshotMode && currentNote.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    liveSession.beginEditingEmptyIfNeeded(content: currentNote.content)
                 }
             }
         }
-        .onChange(of: mode) { _, newMode in
+        .onDisappear {
+            editorController.flushPendingEdits()
+            liveSession.finishEditing()
+        }
+        .onChange(of: mode) { oldMode, newMode in
+            if oldMode == .live {
+                liveSession.finishEditing()
+            } else {
+                editorController.flushPendingEdits()
+            }
             LexiEditorBridge.shared.isCurrentNoteReading = (newMode == .reading)
+            if newMode == .live {
+                liveSession.lastDocumentText = currentNote.content
+                liveSession.noteTitle = currentNote.displayTitle
+                liveSession.showTitleHeader = settings.editorShowTitle
+                liveSession.bind(controller: editorController) { updated in
+                    model.updateNoteContent(note.id, content: updated)
+                }
+                if !snapshotMode && currentNote.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    liveSession.beginEditingEmptyIfNeeded(content: currentNote.content)
+                }
+            }
             model.plugins.notifyActiveLeafChanged()
         }
         .onChange(of: note.id) { _, _ in
             LexiEditorBridge.shared.isCurrentNoteReading = (mode == .reading)
+            liveSession.finishEditing()
+            liveSession.lastDocumentText = currentNote.content
+            liveSession.noteTitle = currentNote.displayTitle
+            liveSession.showTitleHeader = settings.editorShowTitle
         }
-        .onChange(of: note.content) { _, _ in
+        .onChange(of: currentNote.content) { _, updatedContent in
+            if mode == .live {
+                liveSession.syncExternalContent(updatedContent, isComposingIME: editorController.textView?.hasMarkedText() == true)
+            }
             let tv = editorController.textView
             let activelyEditingHere = (tv?.window?.isKeyWindow == true) || (tv?.hasMarkedText() == true)
             if !activelyEditingHere && model.noteConflict(for: note.id) == nil {
@@ -126,6 +160,8 @@ struct NoteWorkspaceView: View {
 
             LexiToolButton(title: mode == .source ? "实时预览" : "源码",
                            active: mode == .source, compact: true) {
+                editorController.flushPendingEdits()
+                if mode == .live { liveSession.finishEditing() }
                 LexiMotion.perform(settings, LexiMotion.fast(settings)) {
                     mode = mode == .source ? .live : .source
                 }
@@ -150,6 +186,8 @@ struct NoteWorkspaceView: View {
 
             Menu {
                 Button(mode == .reading ? "退出阅读视图" : "阅读视图") {
+                    editorController.flushPendingEdits()
+                    if mode == .live { liveSession.finishEditing() }
                     LexiMotion.perform(settings, LexiMotion.fast(settings)) {
                         mode = mode == .reading ? .live : .reading
                     }
@@ -219,40 +257,58 @@ struct NoteWorkspaceView: View {
         switch mode {
         case .source:
             editorPane(horizontalPadding: 56)
-        default:
+        case .live:
+            LiveMarkdownEditorView(
+                note: currentNote,
+                fontSize: CGFloat(settings.editorFontSize),
+                lineHeight: CGFloat(settings.editorLineHeight),
+                design: settings.editorDesign,
+                spellCheck: settings.spellCheck,
+                vaultURL: model.activeVault.map { model.vaultFolder($0) },
+                jumpTarget: jumpTarget,
+                editorController: editorController,
+                session: liveSession,
+                onContentChange: { model.updateNoteContent(note.id, content: $0) },
+                onOpenTarget: { model.openWikiLink($0) },
+                onToggleTodo: { model.toggleTodo(noteID: note.id, line: $0) },
+                previewProvider: { target, anchor in
+                    model.linkTargetPreview(rawTarget: target, anchor: anchor, preferredVaultID: note.vaultID)
+                },
+                documentHeader: AnyView(documentHeader(
+                    maxWidth: settings.limitEditorWidth ? Metrics.contentMaxWidth : nil)),
+                limitContentWidth: settings.limitEditorWidth,
+                showTitleHeader: settings.editorShowTitle
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.workspacePage)
+        case .reading:
             MarkdownPreview(blocks: displayBlocks,
-                                note: currentNote, fontSize: CGFloat(settings.editorFontSize),
-                                vaultURL: model.activeVault.map { model.vaultFolder($0) },
-                                jumpTarget: jumpTarget,
-                                onOpenTarget: { model.openWikiLink($0) },
-                                onToggleTodo: { model.toggleTodo(noteID: note.id, line: $0) },
-                                liveEditing: mode == .live,
-                                onEditBlock: { jumpToSource($0) },
-                                previewProvider: { target, anchor in
-                                    model.linkTargetPreview(rawTarget: target, anchor: anchor, preferredVaultID: note.vaultID)
-                                },
-                                documentHeader: AnyView(documentHeader(
-                                    maxWidth: settings.limitEditorWidth ? Metrics.contentMaxWidth : nil)),
-                                limitContentWidth: settings.limitEditorWidth)
+                            note: currentNote, fontSize: CGFloat(settings.editorFontSize),
+                            vaultURL: model.activeVault.map { model.vaultFolder($0) },
+                            jumpTarget: jumpTarget,
+                            onOpenTarget: { model.openWikiLink($0) },
+                            onToggleTodo: { model.toggleTodo(noteID: note.id, line: $0) },
+                            liveEditing: false,
+                            onEditBlock: nil,
+                            previewProvider: { target, anchor in
+                                model.linkTargetPreview(rawTarget: target, anchor: anchor, preferredVaultID: note.vaultID)
+                            },
+                            documentHeader: AnyView(documentHeader(
+                                maxWidth: settings.limitEditorWidth ? Metrics.contentMaxWidth : nil)),
+                            limitContentWidth: settings.limitEditorWidth)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(palette.workspacePage)
         }
     }
 
     private var displayBlocks: [MDBlock] {
-        var blocks = MarkdownParser.parse(currentNote.content)
-        if let first = blocks.first,
-           case .heading(let level, let content, _) = first.kind,
-           level == 1,
-           MarkdownParser.inlinePlain(content).trimmingCharacters(in: .whitespacesAndNewlines)
-            .caseInsensitiveCompare(currentNote.displayTitle) == .orderedSame {
-            blocks.removeFirst()
-        } else if let first = blocks.first,
-                  case .heading(let level, _, _) = first.kind,
-                  level == 1 {
-            blocks.removeFirst()
-        }
-        return blocks
+        let blocks = MarkdownParser.parse(currentNote.content)
+        return LiveMarkdownEngine.visibleBlocks(
+            blocks,
+            noteTitle: currentNote.displayTitle,
+            showTitleHeader: settings.editorShowTitle,
+            isLeadingSlice: true
+        )
     }
 
     private func documentHeader(maxWidth: CGFloat?, horizontalPadding: CGFloat = 56) -> some View {
@@ -266,8 +322,43 @@ struct NoteWorkspaceView: View {
                                tagPopover: $tagPopover)
     }
 
+    private struct NoteEditorHeaderKey: Hashable {
+        let noteID: String
+        let maxWidth: CGFloat?
+        let horizontalPadding: CGFloat
+        let showTitle: Bool
+        let isDark: Bool
+        let backgroundHex: String
+        let surfaceHex: String
+        let brandHex: String
+        let brandInkHex: String
+        let textPrimaryHex: String
+        let textSecondaryHex: String
+        let workspacePageHex: String
+        let workspaceInspectorHex: String
+        let workspaceLineHex: String
+
+        init(noteID: String, palette: ThemePalette, maxWidth: CGFloat?, horizontalPadding: CGFloat, showTitle: Bool) {
+            self.noteID = noteID
+            self.maxWidth = maxWidth
+            self.horizontalPadding = horizontalPadding
+            self.showTitle = showTitle
+            self.isDark = palette.isDark
+            self.backgroundHex = palette.backgroundHex
+            self.surfaceHex = palette.surfaceHex
+            self.brandHex = palette.brandHex
+            self.brandInkHex = palette.brandInkHex
+            self.textPrimaryHex = palette.textPrimaryHex
+            self.textSecondaryHex = palette.textSecondaryHex
+            self.workspacePageHex = palette.workspacePageHex
+            self.workspaceInspectorHex = palette.workspaceInspectorHex
+            self.workspaceLineHex = palette.workspaceLineHex
+        }
+    }
+
     private func editorPane(horizontalPadding: CGFloat) -> some View {
-        MarkdownTextEditor(text: contentBinding,
+        let maxWidth = settings.limitEditorWidth ? Metrics.contentMaxWidth : nil
+        return MarkdownTextEditor(text: contentBinding,
                                   palette: palette,
                                   fontSize: CGFloat(settings.editorFontSize),
                                   lineHeight: CGFloat(settings.editorLineHeight),
@@ -276,9 +367,15 @@ struct NoteWorkspaceView: View {
                                   controller: editorController,
                                   onTextChange: { model.updateNoteContent(note.id, content: $0) },
                                   documentHeader: AnyView(documentHeader(
-                                    maxWidth: settings.limitEditorWidth ? Metrics.contentMaxWidth : nil,
+                                    maxWidth: maxWidth,
                                     horizontalPadding: horizontalPadding)),
-                                  contentMaxWidth: settings.limitEditorWidth ? Metrics.contentMaxWidth : nil,
+                                  headerKey: AnyHashable(NoteEditorHeaderKey(
+                                    noteID: note.id,
+                                    palette: palette,
+                                    maxWidth: maxWidth,
+                                    horizontalPadding: horizontalPadding,
+                                    showTitle: settings.editorShowTitle)),
+                                  contentMaxWidth: maxWidth,
                                   horizontalPadding: horizontalPadding)
     }
 
@@ -307,6 +404,8 @@ struct NoteWorkspaceView: View {
 
             if settings.editorViewStatus {
                 Button {
+                    editorController.flushPendingEdits()
+                    if mode == .live { liveSession.finishEditing() }
                     LexiMotion.perform(settings, LexiMotion.fast(settings)) {
                         mode = mode == .reading ? .live : .reading
                     }
@@ -630,15 +729,15 @@ struct NoteWorkspaceView: View {
                 set: { model.updateNoteContent(note.id, content: $0) })
     }
 
-    private func jumpToSource(_ line: Int) {
-        LexiMotion.perform(settings, LexiMotion.fast(settings)) { mode = .source }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            editorController.selectLine(max(0, line))
-        }
-    }
-
     private func apply(_ command: EditorCommand) {
-        if mode == .reading { mode = .source }
+        if mode == .reading { mode = .live }
+        if mode == .live {
+            liveSession.applyOrQueue(command,
+                                     in: currentNote.content,
+                                     controller: editorController,
+                                     onContentChange: { model.updateNoteContent(note.id, content: $0) })
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
             editorController.focus()
             editorController.apply(command)
@@ -647,7 +746,7 @@ struct NoteWorkspaceView: View {
 
     private func openFind() {
         findVisible = true
-        if mode != .source { mode = .source }
+        if mode == .reading { mode = .live }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
             findFocused = true
         }
@@ -655,28 +754,64 @@ struct NoteWorkspaceView: View {
 
     private func findNext() {
         guard !findText.isEmpty else { return }
+        if mode == .live {
+            let content = liveSession.isEditing ? liveSession.lastDocumentText : currentNote.content
+            let ns = content as NSString
+            let start = min(NSMaxRange(liveSession.currentGlobalSelection()), ns.length)
+            var found = ns.range(of: findText, options: [.caseInsensitive], range: NSRange(location: start, length: ns.length - start))
+            if found.location == NSNotFound && start > 0 {
+                found = ns.range(of: findText, options: [.caseInsensitive], range: NSRange(location: 0, length: ns.length))
+            }
+            if found.location != NSNotFound {
+                liveSession.activate(utf16Range: found, in: content)
+                findMessage = ""
+            } else {
+                findMessage = "没有匹配内容"
+            }
+            return
+        }
         let found = editorController.findNext(findText)
         findMessage = found ? "" : "没有匹配内容"
     }
 
     private func findPrevious() {
         guard !findText.isEmpty else { return }
-        let range = editorController.selectedRange()
-        let ns = (model.note(note.id)?.content ?? "") as NSString
-        let start = range.location
-        let searchRange = NSRange(location: 0, length: max(0, start))
-        let found = ns.range(of: findText, options: [.caseInsensitive, .backwards], range: searchRange)
-        if found.location != NSNotFound {
-            editorController.setSelection(found)
-            findMessage = ""
-        } else {
-            findMessage = "没有匹配内容"
+        if mode == .live {
+            let content = liveSession.isEditing ? liveSession.lastDocumentText : currentNote.content
+            let ns = content as NSString
+            let selLoc = liveSession.currentGlobalSelection().location
+            let start = selLoc == NSNotFound ? ns.length : min(max(0, selLoc), ns.length)
+            var found = NSRange(location: NSNotFound, length: 0)
+            if start > 0 {
+                found = ns.range(of: findText, options: [.caseInsensitive, .backwards],
+                                 range: NSRange(location: 0, length: start))
+            }
+            if found.location == NSNotFound && ns.length > 0 {
+                found = ns.range(of: findText, options: [.caseInsensitive, .backwards],
+                                 range: NSRange(location: 0, length: ns.length))
+            }
+            if found.location != NSNotFound {
+                liveSession.activate(utf16Range: found, in: content)
+                findMessage = ""
+            } else {
+                findMessage = "没有匹配内容"
+            }
+            return
         }
+        let found = editorController.findPrevious(findText)
+        findMessage = found ? "" : "没有匹配内容"
     }
 
     private func insertCapture(_ text: String) {
         guard !text.isEmpty else { return }
-        if mode == .reading { mode = .source }
+        if mode == .reading { mode = .live }
+        if mode == .live {
+            liveSession.insertOrQueue("\n" + text + "\n",
+                                      in: currentNote.content,
+                                      controller: editorController,
+                                      onContentChange: { model.updateNoteContent(note.id, content: $0) })
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             editorController.focus()
             editorController.insert("\n" + text + "\n")
@@ -687,15 +822,25 @@ struct NoteWorkspaceView: View {
         guard let editorCommand = EditorCommand(rawValue: command) else { return }
         switch editorCommand {
         case .reading:
+            editorController.flushPendingEdits()
+            if mode == .live { liveSession.finishEditing() }
             mode = mode == .reading ? .live : .reading
         case .source:
+            editorController.flushPendingEdits()
+            if mode == .live { liveSession.finishEditing() }
             mode = .source
         case .split:
+            editorController.flushPendingEdits()
             mode = .live
         case .find:
             openFind()
         case .focus:
-            editorController.focus()
+            if mode == .live && !liveSession.isEditing {
+                liveSession.activateNewParagraphAtEnd(in: currentNote.content,
+                                                      onContentChange: { model.updateNoteContent(note.id, content: $0) })
+            } else {
+                editorController.focus()
+            }
         default:
             apply(editorCommand)
         }

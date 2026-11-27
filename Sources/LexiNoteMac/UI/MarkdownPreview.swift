@@ -12,6 +12,17 @@ struct InlineStyle {
     var muted: Bool = false
 }
 
+private extension View {
+    @ViewBuilder
+    func lexiSelectableText(_ enabled: Bool) -> some View {
+        if enabled {
+            self.textSelection(.enabled)
+        } else {
+            self
+        }
+    }
+}
+
 struct MarkdownInlineText: View {
     @Environment(\.lexiPalette) private var palette
     let inlines: [MDInline]
@@ -21,6 +32,7 @@ struct MarkdownInlineText: View {
     var lineSpacing: CGFloat = 0
     var alignment: TextAlignment = .leading
     var struck: Bool = false
+    var allowTextSelection: Bool = true
 
     var body: some View {
         if MarkdownInlineBuilder.containsMath(inlines) {
@@ -33,7 +45,8 @@ struct MarkdownInlineText: View {
                 bold: bold,
                 lineSpacing: lineSpacing,
                 alignment: alignment,
-                struck: struck
+                struck: struck,
+                allowTextSelection: allowTextSelection
             )
         } else {
             let attributed = MarkdownInlineBuilder.build(inlines, size: size, palette: palette,
@@ -41,7 +54,7 @@ struct MarkdownInlineText: View {
             Text(attributed)
                 .lineSpacing(lineSpacing)
                 .multilineTextAlignment(alignment)
-                .textSelection(.enabled)
+                .lexiSelectableText(allowTextSelection)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -58,6 +71,7 @@ private struct InlineMathRichText: View {
     let lineSpacing: CGFloat
     let alignment: TextAlignment
     let struck: Bool
+    var allowTextSelection: Bool = true
 
     var body: some View {
         let _ = mathService.revision
@@ -94,7 +108,7 @@ private struct InlineMathRichText: View {
         composed
             .lineSpacing(lineSpacing)
             .multilineTextAlignment(alignment)
-            .textSelection(.enabled)
+            .lexiSelectableText(allowTextSelection)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -344,7 +358,11 @@ struct MarkdownPreview: View {
     var showsEmptyHint: Bool = true
     var onOpenTarget: (String) -> Void = { _ in }
     var onToggleTodo: (Int) -> Void = { _ in }
-    var onOpenExternal: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var onOpenExternal: (URL) -> Void = { url in
+        if MarkdownParser.isSafeExternalURL(url) {
+            NSWorkspace.shared.open(url)
+        }
+    }
     var liveEditing: Bool = false
     var onEditBlock: ((Int) -> Void)? = nil
     var previewProvider: ((String, String?) -> LinkTargetPreview)? = nil
@@ -378,7 +396,9 @@ struct MarkdownPreview: View {
                             }
                         }
                         if let previewProvider, !note.wikiLinks.isEmpty {
-                            wikiLinksQuickBar(links: note.wikiLinks, previewProvider: previewProvider)
+                            MarkdownWikiLinksQuickBar(links: note.wikiLinks,
+                                                      previewProvider: previewProvider,
+                                                      onOpenTarget: onOpenTarget)
                                 .padding(.top, 8)
                         }
                         Color.clear.frame(height: 36)
@@ -420,14 +440,48 @@ struct MarkdownPreview: View {
                     }
                     return .handled
                 }
+                guard MarkdownParser.isSafeExternalURL(url) else {
+                    return .handled
+                }
                 onOpenExternal(url)
                 return .handled
             })
         }
     }
 
-    private func wikiLinksQuickBar(links: [WikiLink],
-                                   previewProvider: @escaping (String, String?) -> LinkTargetPreview) -> some View {
+    private var emptyHint: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("从一个想法开始。")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(palette.textPrimary)
+            Text("支持 Markdown、`#标签` 与 [[双向链接]]；用 $公式$ 或 $$块级公式$$ 记录推导。")
+                .font(.system(size: 13))
+                .foregroundStyle(palette.textSecondary)
+                .lineSpacing(4)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(palette.softSurface.opacity(palette.isDark ? 0.55 : 0.7))
+        )
+    }
+
+    private func blockAnchor(_ block: MDBlock) -> String {
+        if case .heading(let level, _, let line) = block.kind {
+            return "h-\(line)-\(level)"
+        }
+        return block.id
+    }
+}
+
+struct MarkdownWikiLinksQuickBar: View {
+    @Environment(\.lexiPalette) private var palette
+    let links: [WikiLink]
+    let previewProvider: (String, String?) -> LinkTargetPreview
+    let onOpenTarget: (String) -> Void
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "link")
@@ -461,34 +515,9 @@ struct MarkdownPreview: View {
                 .stroke(palette.workspaceLine.opacity(0.7), lineWidth: 0.6)
         )
     }
-
-    private var emptyHint: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("从一个想法开始。")
-                .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(palette.textPrimary)
-            Text("支持 Markdown、`#标签` 与 [[双向链接]]；用 $公式$ 或 $$块级公式$$ 记录推导。")
-                .font(.system(size: 13))
-                .foregroundStyle(palette.textSecondary)
-                .lineSpacing(4)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(palette.softSurface.opacity(palette.isDark ? 0.55 : 0.7))
-        )
-    }
-
-    private func blockAnchor(_ block: MDBlock) -> String {
-        if case .heading(let level, _, let line) = block.kind {
-            return "h-\(line)-\(level)"
-        }
-        return block.id
-    }
 }
 
-private struct MarkdownWikiLinkChip: View {
+struct MarkdownWikiLinkChip: View {
     @Environment(\.lexiPalette) private var palette
     let link: WikiLink
     let previewProvider: () -> LinkTargetPreview
@@ -543,7 +572,7 @@ private struct MarkdownWikiLinkChip: View {
     }
 }
 
-private struct BlockView: View {
+struct BlockView: View {
     @Environment(\.lexiPalette) private var palette
     let block: MDBlock
     let note: Note
@@ -552,6 +581,7 @@ private struct BlockView: View {
     @Binding var copiedBlock: String?
     let onOpenTarget: (String) -> Void
     let onToggleTodo: (Int) -> Void
+    var allowTextSelection: Bool = true
 
     private var scale: CGFloat { fontSize / 16 }
     private var bodySize: CGFloat { fontSize }
@@ -562,33 +592,34 @@ private struct BlockView: View {
         case .heading(let level, let content, let line):
             let sizes: [CGFloat] = [30, 23, 18.5, 16, 15, 14]
             let size = sizes[min(max(level - 1, 0), sizes.count - 1)] * max(0.8, scale)
-            MarkdownInlineText(inlines: content, size: size, bold: true, lineSpacing: 3)
+            MarkdownInlineText(inlines: content, size: size, bold: true, lineSpacing: 3, allowTextSelection: allowTextSelection)
                 .padding(.top, level == 1 ? 12 : 8)
                 .padding(.bottom, 1)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .id("h-\(line)-\(level)")
 
         case .paragraph(let content):
-            MarkdownInlineText(inlines: content, size: bodySize, lineSpacing: lineSpacing)
+            MarkdownInlineText(inlines: content, size: bodySize, lineSpacing: lineSpacing, allowTextSelection: allowTextSelection)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
         case .list(let items):
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(items) { item in
-                    ListRow(item: item, fontSize: bodySize, onToggle: onToggleTodo)
+                    ListRow(item: item, fontSize: bodySize, onToggle: onToggleTodo, allowTextSelection: allowTextSelection)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .quote(let inner, let callout):
             if let callout {
-                CalloutView(callout: callout, blocks: inner, fontSize: bodySize)
+                CalloutView(callout: callout, blocks: inner, fontSize: bodySize, allowTextSelection: allowTextSelection)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(inner) { child in
                         if case .paragraph(let content) = child.kind {
                             MarkdownInlineText(inlines: content, size: max(13, bodySize - 2),
-                                               color: palette.textSecondary, lineSpacing: 4.5)
+                                               color: palette.textSecondary, lineSpacing: 4.5,
+                                               allowTextSelection: allowTextSelection)
                         }
                     }
                 }
@@ -602,13 +633,13 @@ private struct BlockView: View {
             }
 
         case .code(let language, let code):
-            CodeBlockView(language: language, code: code, copiedBlock: $copiedBlock, blockID: block.id)
+            CodeBlockView(language: language, code: code, copiedBlock: $copiedBlock, blockID: block.id, allowTextSelection: allowTextSelection)
 
         case .table(let headers, let rows):
             TableBlock(headers: headers, rows: rows, fontSize: max(11.5, bodySize - 3))
 
         case .math(let formula):
-            MathBlock(formula: formula, blockID: block.id, fontSize: max(16, bodySize * 1.12), copiedBlock: $copiedBlock)
+            MathBlock(formula: formula, blockID: block.id, fontSize: max(16, bodySize * 1.12), copiedBlock: $copiedBlock, allowTextSelection: allowTextSelection)
 
         case .image(let alt, let source):
             ImageBlock(alt: alt, source: source, vaultURL: vaultURL)
@@ -627,13 +658,15 @@ private struct ListRow: View {
     let item: MDListItem
     let fontSize: CGFloat
     let onToggle: (Int) -> Void
+    var allowTextSelection: Bool = true
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 9) {
             marker
             MarkdownInlineText(inlines: item.content, size: fontSize,
                                color: completed ? palette.textSecondary : palette.textPrimary,
-                               lineSpacing: fontSize * 0.4, struck: completed)
+                               lineSpacing: fontSize * 0.4, struck: completed,
+                               allowTextSelection: allowTextSelection)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.leading, CGFloat(item.depth) * 20)
@@ -686,6 +719,7 @@ private struct CalloutView: View {
     let callout: Callout
     let blocks: [MDBlock]
     let fontSize: CGFloat
+    var allowTextSelection: Bool = true
 
     private var tint: Color {
         switch callout.kind {
@@ -734,14 +768,16 @@ private struct CalloutView: View {
                     switch block.kind {
                     case .paragraph(let content):
                         MarkdownInlineText(inlines: content, size: max(13, fontSize - 2),
-                                           color: palette.textPrimary, lineSpacing: 4.5)
+                                           color: palette.textPrimary, lineSpacing: 4.5,
+                                           allowTextSelection: allowTextSelection)
                     case .list(let items):
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(items) { item in
                                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                                     Text("•").foregroundStyle(tint)
                                     MarkdownInlineText(inlines: item.content, size: max(13, fontSize - 2),
-                                                       color: palette.textPrimary, lineSpacing: 3)
+                                                       color: palette.textPrimary, lineSpacing: 3,
+                                                       allowTextSelection: allowTextSelection)
                                 }
                             }
                         }
@@ -775,6 +811,7 @@ private struct CodeBlockView: View {
     let code: String
     @Binding var copiedBlock: String?
     let blockID: String
+    var allowTextSelection: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -809,7 +846,7 @@ private struct CodeBlockView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(CodeHighlighter.highlight(code, language: language, palette: palette))
                     .lineSpacing(3)
-                    .textSelection(.enabled)
+                    .lexiSelectableText(allowTextSelection)
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -879,13 +916,14 @@ private struct TableBlock: View {
     }
 }
 
-private struct MathBlock: View {
+struct MathBlock: View {
     @Environment(\.lexiPalette) private var palette
     @ObservedObject private var mathService = LexiMathService.shared
     let formula: String
     let blockID: String
     var fontSize: CGFloat = 18
     @Binding var copiedBlock: String?
+    var allowTextSelection: Bool = true
 
     var body: some View {
         let _ = mathService.revision
@@ -920,7 +958,7 @@ private struct MathBlock: View {
                     Text(formula)
                         .font(.system(size: max(12.5, fontSize - 4), design: .monospaced))
                         .foregroundStyle(palette.textPrimary)
-                        .textSelection(.enabled)
+                        .lexiSelectableText(allowTextSelection)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     HStack(spacing: 5) {
@@ -1014,15 +1052,22 @@ private struct ImageBlock: View {
 
     private func resolveLocalImageURL() -> URL? {
         guard let vaultURL else { return nil }
-        let root = vaultURL.standardizedFileURL
+        let root = vaultURL.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
         let clean = source.removingPercentEncoding ?? source
-        let direct = vaultURL.appendingPathComponent(clean).standardizedFileURL
-        if direct.path.hasPrefix(root.path + "/"), FileManager.default.fileExists(atPath: direct.path) {
+        let direct = vaultURL.appendingPathComponent(clean).resolvingSymlinksInPath().standardizedFileURL
+        var isDir: ObjCBool = false
+        if direct.path.hasPrefix(rootPrefix),
+           FileManager.default.fileExists(atPath: direct.path, isDirectory: &isDir),
+           !isDir.boolValue {
             return direct
         }
         let stripped = clean.replacingOccurrences(of: "^(\\.\\./)+", with: "", options: .regularExpression)
-        let fromAttachments = vaultURL.appendingPathComponent(stripped).standardizedFileURL
-        if fromAttachments.path.hasPrefix(root.path + "/"), FileManager.default.fileExists(atPath: fromAttachments.path) {
+        let fromAttachments = vaultURL.appendingPathComponent(stripped).resolvingSymlinksInPath().standardizedFileURL
+        isDir = false
+        if fromAttachments.path.hasPrefix(rootPrefix),
+           FileManager.default.fileExists(atPath: fromAttachments.path, isDirectory: &isDir),
+           !isDir.boolValue {
             return fromAttachments
         }
         return nil

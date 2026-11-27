@@ -92,6 +92,7 @@ struct WindowChrome: NSViewRepresentable {
         private var scheduled = false
         private var lastFullScreen: Bool?
         private var lastTrailing: CGFloat = -1
+        private var lastAppliedPageColor: Color?
 
         deinit {
             teardownObservers()
@@ -102,6 +103,7 @@ struct WindowChrome: NSViewRepresentable {
             guard let window else {
                 teardownObservers()
                 observedWindow = nil
+                lastAppliedPageColor = nil
                 onWindowChange?(nil)
                 return
             }
@@ -109,6 +111,7 @@ struct WindowChrome: NSViewRepresentable {
                 teardownObservers()
                 observedWindow = window
                 nativePitch = nil
+                lastAppliedPageColor = nil
                 configureWindow(window)
                 installObservers(for: window)
                 onWindowChange?(window)
@@ -130,7 +133,10 @@ struct WindowChrome: NSViewRepresentable {
             if window.appearance?.name != target?.name {
                 window.appearance = target
             }
-            window.backgroundColor = NSColor(pageColor)
+            if lastAppliedPageColor != pageColor {
+                window.backgroundColor = NSColor(pageColor)
+                lastAppliedPageColor = pageColor
+            }
         }
 
         private func configureWindow(_ window: NSWindow) {

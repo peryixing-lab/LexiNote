@@ -29,13 +29,57 @@ enum NoteCodec {
         return lines.joined(separator: "\n")
     }
 
+    static func isYamlFrontmatterBlock(_ lines: ArraySlice<String>) -> Bool {
+        var hasKeyLine = false
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            // Markdown headings or blockquotes between `---` rules are content, not YAML frontmatter.
+            if trimmed.hasPrefix("#") || trimmed.hasPrefix(">") {
+                return false
+            }
+            // Indented lines and `- ` list items belong to a preceding top-level YAML key.
+            if rawLine.first == " " || rawLine.first == "\t" || trimmed.hasPrefix("- ") || trimmed == "-" {
+                guard hasKeyLine else { return false }
+                continue
+            }
+            guard let colon = trimmed.firstIndex(of: ":") else {
+                return false
+            }
+            let afterColon = trimmed[trimmed.index(after: colon)...]
+            guard afterColon.isEmpty || afterColon.first == " " || afterColon.first == "\t" else {
+                return false
+            }
+            let cleanKey = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+            guard !cleanKey.isEmpty, cleanKey.count <= 64 else {
+                return false
+            }
+            let isDoubleQuoted = cleanKey.count >= 2 && cleanKey.hasPrefix("\"") && cleanKey.hasSuffix("\"")
+            let isSingleQuoted = cleanKey.count >= 2 && cleanKey.hasPrefix("'") && cleanKey.hasSuffix("'")
+            if !isDoubleQuoted && !isSingleQuoted {
+                if let firstChar = cleanKey.first, "*~`[!-&>{".contains(firstChar) {
+                    return false
+                }
+                if cleanKey.contains("，") || cleanKey.contains("。") || cleanKey.contains("！")
+                    || cleanKey.contains("？") || cleanKey.contains("；")
+                    || cleanKey.contains("\"") || cleanKey.contains("'") {
+                    return false
+                }
+            }
+            hasKeyLine = true
+        }
+        return hasKeyLine
+    }
+
     private static func stripFrontmatter(_ raw: String) -> String {
-        let body = raw.replacingOccurrences(of: "\r\n", with: "\n")
-        guard body.hasPrefix("---\n") else { return raw }
+        var body = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        if body.hasPrefix("\u{FEFF}") { body.removeFirst() }
+        guard body.hasPrefix("---\n") || body == "---" else { return raw }
         let lines = body.components(separatedBy: "\n")
         for idx in 1..<lines.count {
             let t = lines[idx].trimmingCharacters(in: .whitespaces)
             if t == "---" || t == "..." {
+                guard isYamlFrontmatterBlock(lines[1..<idx]) else { return raw }
                 return lines.dropFirst(idx + 1).joined(separator: "\n")
                     .replacingOccurrences(of: "^\\n+", with: "", options: .regularExpression)
             }
@@ -56,13 +100,14 @@ enum NoteCodec {
             var closing: Int?
             var index = 1
             while index < lines.count {
-                if lines[index].trimmingCharacters(in: .whitespaces) == "---" {
+                let t = lines[index].trimmingCharacters(in: .whitespaces)
+                if t == "---" || t == "..." {
                     closing = index
                     break
                 }
                 index += 1
             }
-            if let closing {
+            if let closing, isYamlFrontmatterBlock(lines[1..<closing]) {
                 var currentKey: String?
                 for lineIndex in 1..<closing {
                     let line = lines[lineIndex]

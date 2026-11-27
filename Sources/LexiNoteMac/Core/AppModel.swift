@@ -424,6 +424,7 @@ final class AppModel: ObservableObject {
     }
 
     func flushAll() {
+        EditorController.active?.flushPendingEdits()
         library.flushAllNotes(fallbackNotebook: settings.newNoteNotebook)
         saveSession()
     }
@@ -441,6 +442,7 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func saveNoteNow(_ id: String) -> Bool {
+        EditorController.active?.flushPendingEdits()
         if let current = note(id),
            let conflict = library.checkConcurrentWindowEdit(
                noteID: id,
@@ -934,9 +936,18 @@ final class AppModel: ObservableObject {
 
     func deleteNotePermanently(_ id: String) {
         guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
-        if let vault = vault(notes[index].vaultID) {
-            let url = vaultFolder(vault).appendingPathComponent(notes[index].path)
-            try? FileManager.default.removeItem(at: url)
+        let relPath = notes[index].path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !relPath.isEmpty, let vault = vault(notes[index].vaultID) {
+            let vaultRoot = vaultFolder(vault).resolvingSymlinksInPath().standardizedFileURL
+            let targetURL = vaultRoot.appendingPathComponent(relPath).resolvingSymlinksInPath().standardizedFileURL
+            let rootPrefix = vaultRoot.path.hasSuffix("/") ? vaultRoot.path : vaultRoot.path + "/"
+            var isDir: ObjCBool = false
+            // Never remove the workspace root itself or any directory if path is empty/relative traversal.
+            if targetURL.path.hasPrefix(rootPrefix),
+               FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDir),
+               !isDir.boolValue {
+                try? FileManager.default.removeItem(at: targetURL)
+            }
         }
         library.deleteHistory(for: id)
         windowNoteHashes.removeValue(forKey: id)
@@ -1413,8 +1424,7 @@ final class AppModel: ObservableObject {
 
     func deleteMap(_ id: String) {
         guard let map = map(id) else { return }
-        if let vault = vault(map.vaultID) {
-            let url = vaultFolder(vault).appendingPathComponent("思维导图").appendingPathComponent("\(map.id).mindmap.json")
+        if let vault = vault(map.vaultID), let url = library.mapFileURL(id: map.id, in: vault) {
             try? FileManager.default.removeItem(at: url)
         }
         maps.removeAll { $0.id == id }
@@ -1597,6 +1607,20 @@ final class AppModel: ObservableObject {
         guard let index = canvases.firstIndex(where: { $0.id == board.id }) else { return }
         canvases[index] = board
         saveCanvas(board)
+    }
+
+    func deleteCanvas(_ id: String) {
+        guard let board = canvas(id) else { return }
+        if let vault = vault(board.vaultID), let url = library.canvasFileURL(id: board.id, in: vault) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        canvases.removeAll { $0.id == id }
+        openTabs.removeAll { $0.kind == .canvas && $0.refID == id }
+        if !openTabs.contains(where: { $0.id == selectedTabID }) {
+            selectedTabID = openTabs.last?.id ?? ""
+        }
+        saveSession()
+        showToast("已删除白板", symbol: "trash")
     }
 
     // MARK: Import / export
@@ -1878,13 +1902,18 @@ final class AppModel: ObservableObject {
         do {
             let entries = try PluginZip.readEntries(from: zipURL)
             let fm = FileManager.default
-            let rootPath = destFolder.standardizedFileURL.path
+            let resolvedRoot = destFolder.resolvingSymlinksInPath().standardizedFileURL
+            let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
             var written = 0
             for entry in entries {
-                let target = destFolder.appendingPathComponent(entry.relativePath).standardizedFileURL
-                guard target.path.hasPrefix(rootPath + "/") else { continue }
+                let target = resolvedRoot.appendingPathComponent(entry.relativePath).standardizedFileURL
+                let parentResolved = target.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+                guard target.path.hasPrefix(rootPrefix),
+                      parentResolved.path == resolvedRoot.path || parentResolved.path.hasPrefix(rootPrefix) else { continue }
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try entry.data.write(to: target, options: .atomic)
+                let finalResolved = target.resolvingSymlinksInPath().standardizedFileURL
+                guard finalResolved.path.hasPrefix(rootPrefix) else { continue }
+                try entry.data.write(to: finalResolved, options: .atomic)
                 written += 1
             }
             var vaultName = destFolder.lastPathComponent
@@ -2027,31 +2056,62 @@ final class AppModel: ObservableObject {
                 if let backup = try? JSONDecoder().decode(Backup.self, from: data),
                    (backup.notes != nil || backup.vaults != nil || backup.maps != nil || backup.canvases != nil) {
                     var added = 0
-                    for v in backup.vaults ?? [] where vault(v.id) == nil {
-                        vaults.append(v)
+                    var vaultIdMap: [String: String] = [:]
+                    for v in backup.vaults ?? [] {
+                        var safeVault = v
+                        // Never accept arbitrary local folderPath from untrusted backup JSON.
+                        safeVault.folderPath = nil
+                        safeVault.name = library.sanitizeFolder(v.name)
+                        if !LibraryStore.isSafeDocumentID(safeVault.id) {
+                            safeVault.id = "vault-\(UUID().uuidString.prefix(8).lowercased())"
+                        }
+                        vaultIdMap[v.id] = safeVault.id
+                        if vault(safeVault.id) == nil {
+                            vaults.append(safeVault)
+                        }
                     }
                     library.saveVaults()
-                    for n in backup.notes ?? [] where note(n.id) == nil {
+                    for n in backup.notes ?? [] {
                         var copy = n
-                        if vault(copy.vaultID) == nil { copy.vaultID = activeVaultID }
+                        let mappedVault = vaultIdMap[copy.vaultID] ?? copy.vaultID
+                        copy.vaultID = vault(mappedVault) != nil ? mappedVault : activeVaultID
+                        if !LibraryStore.isSafeDocumentID(copy.id) {
+                            copy.id = "note-\(UUID().uuidString.lowercased())"
+                        }
+                        guard note(copy.id) == nil else { continue }
+                        copy.path = ""
+                        copy.notebook = library.sanitizeFolder(copy.notebook)
                         notes.append(copy)
-                        _ = library.persist(copy, fallbackNotebook: settings.newNoteNotebook)
+                        let persisted = library.persist(copy, fallbackNotebook: settings.newNoteNotebook)
+                        if let idx = notes.firstIndex(where: { $0.id == persisted.id }) {
+                            notes[idx] = persisted
+                        }
                         if firstNoteID == nil {
-                            firstNoteID = copy.id
-                            firstTitle = copy.displayTitle
+                            firstNoteID = persisted.id
+                            firstTitle = persisted.displayTitle
                         }
                         added += 1
                     }
-                    for m in backup.maps ?? [] where map(m.id) == nil {
+                    for m in backup.maps ?? [] {
                         var copy = m
-                        if vault(copy.vaultID) == nil { copy.vaultID = activeVaultID }
+                        let mappedVault = vaultIdMap[copy.vaultID] ?? copy.vaultID
+                        copy.vaultID = vault(mappedVault) != nil ? mappedVault : activeVaultID
+                        if !LibraryStore.isSafeDocumentID(copy.id) {
+                            copy.id = "map-\(UUID().uuidString.lowercased())"
+                        }
+                        guard map(copy.id) == nil else { continue }
                         maps.append(copy)
                         saveMap(copy)
                         openedExtras += 1
                     }
-                    for c in backup.canvases ?? [] where canvases.first(where: { $0.id == c.id }) == nil {
+                    for c in backup.canvases ?? [] {
                         var copy = c
-                        if vault(copy.vaultID) == nil { copy.vaultID = activeVaultID }
+                        let mappedVault = vaultIdMap[copy.vaultID] ?? copy.vaultID
+                        copy.vaultID = vault(mappedVault) != nil ? mappedVault : activeVaultID
+                        if !LibraryStore.isSafeDocumentID(copy.id) {
+                            copy.id = "canvas-\(UUID().uuidString.lowercased())"
+                        }
+                        guard canvases.first(where: { $0.id == copy.id }) == nil else { continue }
                         canvases.append(copy)
                         library.saveCanvas(copy)
                         openedExtras += 1
@@ -2061,6 +2121,9 @@ final class AppModel: ObservableObject {
                     continue
                 }
                 if var mindMap = try? JSONDecoder().decode(MindMap.self, from: data) {
+                    if !LibraryStore.isSafeDocumentID(mindMap.id) {
+                        mindMap.id = "map-\(UUID().uuidString.lowercased())"
+                    }
                     if let existing = map(mindMap.id) {
                         openMap(existing.id)
                     } else {
@@ -2074,6 +2137,9 @@ final class AppModel: ObservableObject {
                     continue
                 }
                 if var board = try? JSONDecoder().decode(CanvasBoard.self, from: data) {
+                    if !LibraryStore.isSafeDocumentID(board.id) {
+                        board.id = "canvas-\(UUID().uuidString.lowercased())"
+                    }
                     if let existing = canvas(board.id) {
                         openCanvas(existing.id)
                     } else {

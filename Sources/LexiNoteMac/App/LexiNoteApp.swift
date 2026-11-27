@@ -13,7 +13,12 @@ struct WorkspaceWindowPayload: Codable, Hashable {
 
 @MainActor
 enum AppEnvironment {
-    static let isSnapshot = CommandLine.arguments.contains("--snapshot")
+    static let isSelfTest = CommandLine.arguments.contains("--selftest")
+        || CommandLine.arguments.contains("--history-selftest")
+        || CommandLine.arguments.contains("--discovery-selftest")
+
+    static let isSnapshot = isSelfTest
+        || CommandLine.arguments.contains("--snapshot")
         || CommandLine.arguments.contains("--window-shot")
         || CommandLine.arguments.contains("--settings-shot")
 
@@ -54,10 +59,18 @@ final class WindowRegistry: ObservableObject {
         weak var settings: SettingsStore?
     }
 
+    private struct MenuSignature: Equatable {
+        var activeWindowID: ObjectIdentifier?
+        var hasCurrentNote: Bool
+        var showSidebar: Bool
+        var showInspector: Bool
+    }
+
     private var entries: [ObjectIdentifier: Entry] = [:]
     private weak var activeWindow: NSWindow?
     private var appObservers: [NSObjectProtocol] = []
     private var activeCancellables: [AnyCancellable] = []
+    private var lastMenuSignature: MenuSignature?
 
     @Published private(set) var revision: Int = 0
 
@@ -166,16 +179,28 @@ final class WindowRegistry: ObservableObject {
             if let model = entry.model {
                 model.objectWillChange
                     .receive(on: RunLoop.main)
-                    .sink { [weak self] _ in self?.revision &+= 1 }
+                    .sink { [weak self] _ in self?.updateMenuSignatureIfNeeded() }
                     .store(in: &activeCancellables)
             }
             if let settings = entry.settings {
                 settings.objectWillChange
                     .receive(on: RunLoop.main)
-                    .sink { [weak self] _ in self?.revision &+= 1 }
+                    .sink { [weak self] _ in self?.updateMenuSignatureIfNeeded() }
                     .store(in: &activeCancellables)
             }
         }
+        updateMenuSignatureIfNeeded()
+    }
+
+    private func updateMenuSignatureIfNeeded() {
+        let signature = MenuSignature(
+            activeWindowID: activeWindow.map(ObjectIdentifier.init),
+            hasCurrentNote: currentModel.currentNote != nil,
+            showSidebar: currentSettings.showSidebar,
+            showInspector: currentSettings.showInspector
+        )
+        guard signature != lastMenuSignature else { return }
+        lastMenuSignature = signature
         revision &+= 1
     }
 
@@ -192,7 +217,9 @@ private struct WorkspaceWindowHost: View {
     let payload: WorkspaceWindowPayload
 
     var body: some View {
-        if AppEnvironment.isSnapshot || (payload.sessionID == WorkspaceWindowPayload.primary.sessionID && payload.vaultID == nil) {
+        if AppEnvironment.isSelfTest {
+            EmptyView()
+        } else if AppEnvironment.isSnapshot || (payload.sessionID == WorkspaceWindowPayload.primary.sessionID && payload.vaultID == nil) {
             ManagedRootView(model: AppEnvironment.model, settings: AppEnvironment.settings)
         } else {
             SecondaryWorkspaceWindowHost(vaultID: payload.vaultID)

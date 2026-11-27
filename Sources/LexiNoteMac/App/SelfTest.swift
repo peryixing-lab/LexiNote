@@ -274,6 +274,11 @@ enum SelfTest {
         let discoveryFailures = runDiscoveryFeaturesSelfTests(baseRoot: root)
         failures.append(contentsOf: discoveryFailures)
         failures.append(contentsOf: runEditorScrollingTests())
+        failures.append(contentsOf: runLiveEditorSelfTests())
+        failures.append(contentsOf: runWysiwygEditorSelfTests())
+        failures.append(contentsOf: runBatch1RegressionTests(baseRoot: root))
+        failures.append(contentsOf: runBatch2SecuritySelfTests(baseRoot: root))
+        failures.append(contentsOf: runBatch3ParitySelfTests(baseRoot: root))
 
         defaults.removePersistentDomain(forName: suiteName)
 
@@ -380,6 +385,14 @@ enum SelfTest {
         if let activeController = EditorController.active,
            let activeTV = activeController.textView,
            let docView = activeTV.superview as? MarkdownEditorDocumentView {
+            // 0. Pure TextKit 1 initialization and matching base font / paragraph style
+            check(activeTV.textStorage != nil && activeTV.textContainer != nil && activeTV.layoutManager != nil,
+                  "编辑器应从初始化即使用 TextKit 1 管线")
+            check(activeTV.font != nil && abs((activeTV.font?.pointSize ?? 0) - CGFloat(editSettings.editorFontSize)) < 0.1,
+                  "编辑器 textView.font 字号应与设置一致")
+            check(activeTV.defaultParagraphStyle != nil, "编辑器应设置一致的 defaultParagraphStyle")
+            check(activeTV.typingAttributes[.kern] == nil, "编辑器 typingAttributes 不应附带额外 kern 偏移")
+
             // 1. Mid-document typing + SwiftUI re-render keeps cursor in place
             editWindow.makeFirstResponder(activeTV)
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
@@ -414,6 +427,71 @@ enum SelfTest {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             check(!activeTV.hasMarkedText() && activeTV.selectedRange() == NSRange(location: 14, length: 0),
                   "输入法上屏提交后光标应停留在提交词末尾 14，实际 \(activeTV.selectedRange())")
+
+            // 2b. Multi-keystroke Pinyin + saveState churn + unmarkText sync
+            for (idx, py) in ["n", "ni", "nih", "niha", "nihao"].enumerated() {
+                let replaceRange = idx == 0 ? activeTV.selectedRange() : activeTV.markedRange()
+                activeTV.setMarkedText(py,
+                                       selectedRange: NSRange(location: (py as NSString).length, length: 0),
+                                       replacementRange: replaceRange)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                editModel.saveState = idx.isMultiple(of: 2) ? .saving : .saved(Date())
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                let curMarked = activeTV.markedRange()
+                let curSlice = curMarked.location != NSNotFound
+                    ? (activeTV.string as NSString).substring(with: curMarked)
+                    : ""
+                check(activeTV.hasMarkedText() && curMarked == NSRange(location: 14, length: (py as NSString).length),
+                      "连续拼音键入「\(py)」期间 markedRange 应保持完整，实际 \(curMarked)")
+                check(curSlice == py, "连续拼音键入「\(py)」期间拼音不应消失，实际「\(curSlice)」")
+                check(activeTV.selectedRange() == NSRange(location: 14 + (py as NSString).length, length: 0),
+                      "连续拼音键入「\(py)」期间光标不应漂移，实际 \(activeTV.selectedRange())")
+            }
+            activeTV.unmarkText()
+            editModel.saveState = .saving
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            editModel.saveState = .saved(Date())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            check(!activeTV.hasMarkedText() && activeTV.selectedRange() == NSRange(location: 19, length: 0),
+                  "unmarkText 上屏原串后光标应停留在 19，实际 \(activeTV.selectedRange())")
+            check((activeTV.string as NSString).substring(with: NSRange(location: 14, length: 5)) == "nihao",
+                  "unmarkText 后原拼音文本「nihao」不应被清空")
+            check(editModel.note(editNote.id)?.content == activeTV.string,
+                  "unmarkText 后编辑器内容应同步到模型")
+
+            // 2c. Apple Pinyin partial commit (insertText + setMarkedText in same turn) + commit
+            activeTV.setMarkedText("woshizhongguo",
+                                   selectedRange: NSRange(location: 13, length: 0),
+                                   replacementRange: activeTV.selectedRange())
+            activeTV.insertText("我是", replacementRange: activeTV.markedRange())
+            activeTV.setMarkedText("zhongguo",
+                                   selectedRange: NSRange(location: 8, length: 0),
+                                   replacementRange: NSRange(location: 21, length: 0))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            editModel.saveState = .saving
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            editModel.saveState = .saved(Date())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            check(activeTV.hasMarkedText() && activeTV.markedRange() == NSRange(location: 21, length: 8),
+                  "分步上屏「我是」并继续组字「zhongguo」不应丢失剩余拼音，实际 \(activeTV.markedRange())")
+            check((activeTV.string as NSString).substring(with: NSRange(location: 19, length: 2)) == "我是",
+                  "分步上屏前缀「我是」应保留在 19")
+            check(activeTV.selectedRange() == NSRange(location: 29, length: 0),
+                  "分步组字期间光标应保持在 29，实际 \(activeTV.selectedRange())")
+            activeTV.insertText("中国", replacementRange: activeTV.markedRange())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            check(!activeTV.hasMarkedText() && activeTV.selectedRange() == NSRange(location: 23, length: 0),
+                  "完整上屏后光标应停在 23，实际 \(activeTV.selectedRange())")
+            check(editModel.note(editNote.id)?.content == activeTV.string,
+                  "完整上屏后模型内容应与编辑器一致")
+
+            // 2d. Multi-line mid-document insertion keeps exact caret offset without jumping lines
+            activeTV.insertText("\n第二段开始：", replacementRange: activeTV.selectedRange())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            activeTV.insertText("中文输入", replacementRange: activeTV.selectedRange())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            check(activeTV.selectedRange() == NSRange(location: 34, length: 0),
+                  "多行中段插入中文后光标应严格留在 34，实际 \(activeTV.selectedRange())")
 
             // 3. Heading command keeps caret on transformed line before trailing newline
             let line2Start = (activeTV.string as NSString).range(of: "第二行正文").location
@@ -1805,6 +1883,1298 @@ enum SelfTest {
               "一键插入 [[\(alpha.displayTitle)]] 后孤立笔记应变为已连接")
 
         defaults.removePersistentDomain(forName: suiteName)
+        return failures
+    }
+
+    private struct LiveEditorTestHostView: View {
+        @ObservedObject var model: AppModel
+        let noteID: String
+        @ObservedObject var session: LiveEditorSession
+        @ObservedObject var controller: EditorController
+        let settings: SettingsStore
+
+        var body: some View {
+            if let note = model.note(noteID) {
+                LiveMarkdownEditorView(
+                    note: note,
+                    fontSize: CGFloat(settings.editorFontSize),
+                    lineHeight: CGFloat(settings.editorLineHeight),
+                    design: settings.editorDesign,
+                    spellCheck: false,
+                    vaultURL: nil,
+                    editorController: controller,
+                    session: session,
+                    onContentChange: { model.updateNoteContent(noteID, content: $0) },
+                    onToggleTodo: { model.toggleTodo(noteID: noteID, line: $0) },
+                    limitContentWidth: settings.limitEditorWidth,
+                    showTitleHeader: settings.editorShowTitle
+                )
+            }
+        }
+    }
+
+    private static func runLiveEditorSelfTests() -> [String] {
+        var failures: [String] = []
+        func check(_ condition: Bool, _ message: String) {
+            if !condition { failures.append("实时编辑：\(message)") }
+        }
+
+        // 1. LiveMarkdownEngine unit assertions
+        let sampleDoc = """
+        # 示例文档
+
+        第一段正文。
+
+        - [ ] 待办一
+        - [x] 待办二
+
+        ```swift
+        let x = 1
+        ```
+
+        $$
+        a^2 + b^2 = c^2
+        $$
+
+        | 列一 | 列二 |
+        | --- | --- |
+        | 值一 | 值二 |
+
+        ---
+
+        末尾内容
+        """
+        let parsed = MarkdownParser.parse(sampleDoc)
+        check(parsed.count == 8, "示例文档应解析出 8 个块，实际 \(parsed.count)")
+        if parsed.count >= 8 {
+            check(parsed[0].line == 0 && parsed[0].endLine == 0, "标题行范围应为 0...0")
+            check(parsed[1].line == 2 && parsed[1].endLine == 2, "段落行范围应为 2...2")
+            check(parsed[2].line == 4 && parsed[2].endLine == 5, "列表行范围应为 4...5")
+            check(parsed[3].line == 7 && parsed[3].endLine == 9, "代码块行范围应为 7...9")
+            check(parsed[4].line == 11 && parsed[4].endLine == 13, "公式块行范围应为 11...13")
+            check(parsed[5].line == 15 && parsed[5].endLine == 17, "表格块行范围应为 15...17")
+            check(parsed[6].line == 19 && parsed[6].endLine == 19, "分隔线行范围应为 19...19")
+            check(parsed[7].line == 21 && parsed[7].endLine == 21, "末尾段落行范围应为 21...21")
+        }
+
+        let frontmatterDoc = "---\ntitle: 前置元数据\n---\n\n# 主标题\n\n- [ ] 带前置待办"
+        let fmBlocks = MarkdownParser.parse(frontmatterDoc)
+        let fmOutline = MarkdownParser.outline(frontmatterDoc)
+        check(fmBlocks.count == 2 && fmBlocks[0].line == 4 && fmBlocks[1].line == 6,
+              "带 frontmatter 时块行号应计入前置偏移，实际 \(fmBlocks.map(\.line))")
+        if case .list(let fmItems) = fmBlocks.last?.kind, case .todo(_, let todoLine) = fmItems.first?.marker {
+            check(todoLine == 6, "带 frontmatter 时待办行号应为 6，实际 \(todoLine)")
+        } else {
+            failures.append("实时编辑：带 frontmatter 的列表解析失败")
+        }
+        check(fmOutline.first?.id == "h-4-1" && fmOutline.first?.line == 4,
+              "带 frontmatter 的大纲 ID 应与块行号对齐，实际 \(fmOutline.first?.id ?? "nil")")
+
+        // Trailing slice with --- dividers must NOT treat --- as frontmatter
+        let dividerDoc = "# 头部\n\n中间段落\n\n---\n\n分隔线后正文\n\n---"
+        let midRange = LiveMarkdownEngine.range(in: dividerDoc, forLine: 2)
+        let midSlice = (dividerDoc as NSString).substring(with: midRange.nsRange)
+        check(midSlice == "中间段落" && !midSlice.contains("\n"),
+              "range(in:forLine:) 应排除块间空行，实际「\(midSlice)」")
+        let trailingDivBlocks = LiveMarkdownEngine.blocks(in: dividerDoc,
+                                                          utf16Start: midRange.end,
+                                                          utf16End: (dividerDoc as NSString).length)
+        check(trailingDivBlocks.count == 3,
+              "start > 0 切片不应把后续 --- 当成 frontmatter，应保留 3 个块，实际 \(trailingDivBlocks.count)")
+        check(trailingDivBlocks.dropFirst().first?.line == 6,
+              "尾随切片块应保留全局行号 6，实际 \(trailingDivBlocks.dropFirst().first?.line ?? -1)")
+
+        let spliced = LiveMarkdownEngine.splice(content: dividerDoc, range: midRange, replacement: "修改后的中间段落")
+        check(spliced.content.hasPrefix("# 头部\n\n") && spliced.content.hasSuffix("\n\n---\n\n分隔线后正文\n\n---")
+                && spliced.content.contains("修改后的中间段落"),
+              "splice 应仅替换目标块并保留上下文")
+
+        // Newline actions
+        check(LiveMarkdownEngine.newlineAction(activeSource: "# 标题", kind: .heading, caretUTF16: 4)
+                == .advanceNewBlock(insertText: "\n\n", trimTrailingNewlineCount: 0),
+              "标题末尾回车应直接推进到新段落")
+        check(LiveMarkdownEngine.newlineAction(activeSource: "普通段落", kind: .paragraph, caretUTF16: 4) == .none,
+              "普通段落单次回车应保留在块内换行")
+        check(LiveMarkdownEngine.newlineAction(activeSource: "普通段落\n", kind: .paragraph, caretUTF16: 5)
+                == .advanceNewBlock(insertText: "\n\n", trimTrailingNewlineCount: 1),
+              "普通段落连续两次回车应提交当前块并开启新块")
+        check(LiveMarkdownEngine.newlineAction(activeSource: "```swift\nlet a = 1", kind: .code, caretUTF16: 18) == .none,
+              "未闭合代码块内回车应留在代码块内")
+        check(LiveMarkdownEngine.newlineAction(activeSource: "```swift\nlet a = 1\n```", kind: .code, caretUTF16: 22)
+                == .advanceNewBlock(insertText: "\n\n", trimTrailingNewlineCount: 0),
+              "已闭合代码块末尾回车应退出代码块")
+        check(LiveMarkdownEngine.newlineAction(activeSource: "$$\nx^2", kind: .math, caretUTF16: 6) == .none,
+              "未闭合公式块内回车应留在公式块内")
+        check(LiveMarkdownEngine.newlineAction(activeSource: "$$\nx^2\n$$", kind: .math, caretUTF16: 9)
+                == .advanceNewBlock(insertText: "\n\n", trimTrailingNewlineCount: 0),
+              "已闭合公式块末尾回车应退出公式块")
+        check(LiveMarkdownEngine.newlineAction(activeSource: "---", kind: .divider, caretUTF16: 3)
+                == .advanceNewBlock(insertText: "\n\n", trimTrailingNewlineCount: 0),
+              "分隔线末尾回车应推进到新块")
+
+        // Navigation, append, merge, offset map, heading visibility
+        let navDoc = "# 实时编辑测试\n\n第一段\n\n第二段"
+        let secondRange = LiveMarkdownEngine.range(in: navDoc, forLine: 4)
+        let prevVisible = LiveMarkdownEngine.previousBlockRange(in: navDoc, before: secondRange,
+                                                                 noteTitle: "实时编辑测试", showTitleHeader: true)
+        check(prevVisible.map { (navDoc as NSString).substring(with: $0.nsRange) } == "第一段",
+              "previousBlockRange 应跳过隐藏首行标题并定位到上一可见块")
+        let firstVisible = LiveMarkdownEngine.range(in: navDoc, forLine: 2)
+        let nextVisible = LiveMarkdownEngine.nextBlockRange(in: navDoc, after: firstVisible)
+        check(nextVisible.map { (navDoc as NSString).substring(with: $0.nsRange) } == "第二段",
+              "nextBlockRange 应定位到下一块")
+        let appended = LiveMarkdownEngine.appendNewBlock(to: "首段")
+        check(appended.content == "首段\n\n" && appended.range.start == 4 && appended.range.end == 4,
+              "appendNewBlock 应补全双换行并指向末尾空块")
+        if let merged = LiveMarkdownEngine.mergeWithPreviousBlock(in: navDoc, activeRange: secondRange,
+                                                                  noteTitle: "实时编辑测试", showTitleHeader: true) {
+            check(merged.content == "# 实时编辑测试\n\n第一段第二段" && merged.caretInBlock == 3,
+                  "mergeWithPreviousBlock 应合并相邻段落并把光标放在拼接处")
+        } else {
+            failures.append("实时编辑：mergeWithPreviousBlock 应返回合并结果")
+        }
+        check(LiveMarkdownEngine.mapOffset(before: "abc\n\ndef", after: "abcXYZ\n\ndef", offset: 6) == 9,
+              "mapOffset 应按前后缀映射外部变更后的全局偏移")
+        if let h1Complex = MarkdownParser.parse("# 时间复杂度核心笔记").first,
+           let h1New = MarkdownParser.parse("# 第一章").first {
+            check(LiveMarkdownEngine.shouldHideLeadingHeading(h1Complex, noteTitle: "时间复杂度", showTitleHeader: true),
+                  "匹配笔记标题的首行 H1 在显示标题栏时应隐藏")
+            check(!LiveMarkdownEngine.shouldHideLeadingHeading(h1New, noteTitle: "无标题笔记", showTitleHeader: true),
+                  "无标题笔记中新键入的一级标题不应被误隐藏")
+            check(!LiveMarkdownEngine.shouldHideLeadingHeading(h1Complex, noteTitle: "时间复杂度", showTitleHeader: false),
+                  "关闭显示标题栏后不应隐藏首行 H1")
+        }
+
+        // Helper view finders
+        func findInlineContainer(in view: NSView) -> InlineBlockEditorContainerView? {
+            if let container = view as? InlineBlockEditorContainerView { return container }
+            for sub in view.subviews {
+                if let found = findInlineContainer(in: sub) { return found }
+            }
+            return nil
+        }
+        func findFullSourceScroll(in view: NSView) -> MarkdownEditorScrollView? {
+            if let scroll = view as? MarkdownEditorScrollView { return scroll }
+            for sub in view.subviews {
+                if let found = findFullSourceScroll(in: sub) { return found }
+            }
+            return nil
+        }
+
+        // 2. Mounted NoteWorkspaceView in .live mode (empty note stays .live + command palette + bridge)
+        let suiteName = "com.lexinote.mac.selftest.live"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let liveSettings = SettingsStore(defaults: defaults)
+        liveSettings.showWelcome = false
+        liveSettings.useMaterial = false
+        liveSettings.defaultPresentation = .live
+        liveSettings.editorDefaultMode = "live"
+
+        let liveModel = AppModel(settings: liveSettings, inMemory: true, seedDemo: false)
+        let emptyNote = liveModel.createNote(title: "无标题笔记", content: "", notebook: "测试")
+        liveModel.openNote(emptyNote.id)
+
+        let emptyWorkspace = NoteWorkspaceView(model: liveModel, settings: liveSettings, note: emptyNote)
+            .environment(\.lexiPalette, ThemeEngine.original(dark: false))
+        let emptyHosting = NSHostingView(rootView: emptyWorkspace)
+        let emptyWindow = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 760, height: 520),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+        emptyWindow.isReleasedWhenClosed = false
+        emptyWindow.contentView = emptyHosting
+        emptyWindow.orderFrontRegardless()
+        emptyWindow.makeKey()
+        emptyHosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+
+        check(findFullSourceScroll(in: emptyHosting) == nil,
+              "空笔记在实时预览模式下不应被强制跳转到整篇源码模式")
+        if let inlineContainer = findInlineContainer(in: emptyHosting) {
+            let inlineTV = inlineContainer.textView
+            emptyWindow.makeFirstResponder(inlineTV)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            inlineTV.insertText("# 第一章", replacementRange: inlineTV.selectedRange())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            check(liveModel.note(emptyNote.id)?.content == "# 第一章",
+                  "空笔记实时预览直接输入后应同步到模型，实际「\(liveModel.note(emptyNote.id)?.content ?? "")」")
+
+            // Enter on heading advances to a fresh paragraph block
+            inlineTV.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.10))
+            if let nextContainer = findInlineContainer(in: emptyHosting) {
+                let nextTV = nextContainer.textView
+                emptyWindow.makeFirstResponder(nextTV)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.04))
+                nextTV.insertText("正文内容", replacementRange: nextTV.selectedRange())
+                RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+                check(liveModel.note(emptyNote.id)?.content == "# 第一章\n\n正文内容",
+                      "标题行尾回车后应在新段继续输入并保留前文，实际「\(liveModel.note(emptyNote.id)?.content ?? "")」")
+            } else {
+                failures.append("实时编辑：标题回车推进后未能挂载新段落编辑器")
+            }
+
+            // Esc finishes inline editing cleanly, then formatting command re-enters inline editing in .live mode
+            if let currentTV = findInlineContainer(in: emptyHosting)?.textView {
+                currentTV.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+                RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            }
+            check(findInlineContainer(in: emptyHosting) == nil, "按下 Esc 后应退出行内编辑态恢复完整渲染")
+
+            NotificationCenter.default.post(name: .lexiEditorCommand, object: nil,
+                                            userInfo: ["command": EditorCommand.todo.rawValue])
+            RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+            check(findFullSourceScroll(in: emptyHosting) == nil,
+                  "实时预览模式下执行格式命令不应切到整篇源码模式")
+            check((liveModel.note(emptyNote.id)?.content ?? "").contains("- [ ] 待完成事项"),
+                  "实时预览模式下执行待办命令应直接插入到正文，实际「\(liveModel.note(emptyNote.id)?.content ?? "")」")
+        } else {
+            failures.append("实时编辑：空笔记打开实时预览时应自动挂载行内块编辑器")
+        }
+        emptyWindow.orderOut(nil)
+        emptyWindow.contentView = nil
+
+        // 3. Multi-block LiveMarkdownEditorView test: middle-block edit, Chinese IME, LexiEditorBridge, trailing todo
+        let multiContent = "# 实时编辑测试\n\n第一段内容。\n\n中间段落待编辑。\n\n- [ ] 末尾待办项"
+        let multiNote = liveModel.createNote(title: "实时编辑测试", content: multiContent, notebook: "测试")
+        liveModel.openNote(multiNote.id)
+
+        let session = LiveEditorSession()
+        session.lastDocumentText = multiContent
+        session.noteTitle = multiNote.displayTitle
+        session.showTitleHeader = liveSettings.editorShowTitle
+        let controller = EditorController()
+
+        let hostView = LiveEditorTestHostView(model: liveModel,
+                                              noteID: multiNote.id,
+                                              session: session,
+                                              controller: controller,
+                                              settings: liveSettings)
+            .environment(\.lexiPalette, ThemeEngine.original(dark: false))
+        let multiHosting = NSHostingView(rootView: hostView)
+        let multiWindow = NSWindow(contentRect: NSRect(x: 140, y: 140, width: 760, height: 520),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+        multiWindow.isReleasedWhenClosed = false
+        multiWindow.contentView = multiHosting
+        multiWindow.orderFrontRegardless()
+        multiWindow.makeKey()
+        defer { multiWindow.orderOut(nil); multiWindow.contentView = nil }
+        multiHosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.10))
+
+        // Activate middle paragraph (line 4)
+        session.activateBlock(atLine: 4, in: liveModel.note(multiNote.id)?.content ?? "")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+
+        if let midContainer = findInlineContainer(in: multiHosting) {
+            let midTV = midContainer.textView
+            check(midTV.string == "中间段落待编辑。", "激活第 4 行时行内编辑器应仅承载该块内容，实际「\(midTV.string)」")
+
+            // IME marked text + saveState churn + insertText + unmarkText
+            multiWindow.makeFirstResponder(midTV)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.04))
+            midTV.setSelectedRange(NSRange(location: 4, length: 0))
+            midTV.setMarkedText("ceshi", selectedRange: NSRange(location: 5, length: 0), replacementRange: midTV.selectedRange())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            liveModel.saveState = .saving
+            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            liveModel.saveState = .saved(Date())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            check(midTV.hasMarkedText() && midTV.selectedRange() == NSRange(location: 9, length: 0),
+                  "行内块输入法组字期间触发状态重绘不应破坏 markedText 与光标，实际 \(midTV.selectedRange())")
+            midTV.insertText("实时", replacementRange: midTV.markedRange())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+            check(!midTV.hasMarkedText() && midTV.string == "中间段落实时待编辑。",
+                  "输入法上屏提交后应准确写入当前块，实际「\(midTV.string)」")
+            let currentFull = liveModel.note(multiNote.id)?.content ?? ""
+            check(currentFull.contains("# 实时编辑测试") && currentFull.contains("第一段内容。")
+                    && currentFull.contains("中间段落实时待编辑。") && currentFull.contains("- [ ] 末尾待办项"),
+                  "编辑中间块时前后文块应完整保留，实际「\(currentFull)」")
+
+            // LexiEditorBridge full-document snapshot and replaceSelection while in .live inline edit
+            LexiEditorBridge.shared.isCurrentNoteReading = false
+            let snap = LexiEditorBridge.shared.snapshotDictionary(model: liveModel)
+            let snapContent = snap?["content"] as? String
+            let snapSel = snap?["selection"] as? [String: Any]
+            let snapFrom = snapSel?["from"] as? Int ?? -1
+            let expectedMiddleStart = (currentFull as NSString).range(of: "中间段落实时待编辑。").location
+            check(snapContent == currentFull, "行内编辑期间 snapshotDictionary 应返回全文内容")
+            check(snapFrom == expectedMiddleStart + 6,
+                  "行内编辑期间 snapshotDictionary selection 应返回全局 UTF-16 偏移 \(expectedMiddleStart + 6)，实际 \(snapFrom)")
+
+            let rev = snap?["revision"] as? Int
+            do {
+                let replaceRes = try LexiEditorBridge.shared.replaceSelection(
+                    model: liveModel,
+                    text: "桥接",
+                    from: expectedMiddleStart + 6,
+                    to: expectedMiddleStart + 6,
+                    expectedRevision: rev
+                )
+                let replacedContent = replaceRes["content"] as? String ?? ""
+                check(replacedContent.contains("中间段落实时桥接待编辑。") && replacedContent.contains("- [ ] 末尾待办项"),
+                      "行内编辑期间 replaceSelection 应按全局偏移更新全文，实际「\(replacedContent)」")
+            } catch {
+                failures.append("实时编辑：replaceSelection 抛出意外错误：\(error)")
+            }
+
+            // Esc exits inline edit
+            midTV.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            check(!session.isEditing, "Esc 应结束当前块的行内编辑态")
+        } else {
+            failures.append("实时编辑：未能挂载中间块的行内编辑器")
+        }
+
+        // Trailing todo toggle updates the right line in note.content
+        liveModel.toggleTodo(noteID: multiNote.id, line: 6)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        check((liveModel.note(multiNote.id)?.content ?? "").contains("- [x] 末尾待办项"),
+              "切换末尾待办项应精准改写第 6 行，实际「\(liveModel.note(multiNote.id)?.content ?? "")」")
+
+        if failures.isEmpty { print("LIVE_EDITOR_SELFTEST PASS") }
+        return failures
+    }
+
+    @MainActor
+    private static func runWysiwygEditorSelfTests() -> [String] {
+        var failures: [String] = []
+        func check(_ cond: @autoclosure () -> Bool, _ msg: String) {
+            if !cond() { failures.append("所见即所得编辑：\(msg)") }
+        }
+
+        // 1. RichMarkdownCodec round-trip & mutation tests
+        let palette = ThemeEngine.original(dark: false)
+        let nestedInline = "前缀 **粗体 *嵌套斜体*** ~~删除~~ ==重点== `inline` [文档](https://example.com) [[目标页|展示名]] $E=mc^2$"
+        let attr = RichMarkdownCodec.attributedString(fromInlineMarkdown: nestedInline,
+                                                      flavor: .paragraph,
+                                                      fontSize: 16,
+                                                      lineHeight: 1.5,
+                                                      design: .system,
+                                                      palette: palette)
+        let roundTrippedInline = RichMarkdownCodec.inlineMarkdown(from: attr)
+        check(!attr.string.contains("**") && !attr.string.contains("~~") && !attr.string.contains("=="),
+              "富文本水合不应暴露 Markdown 语法定界符，实际「\(attr.string)」")
+        check(attr.string.contains("嵌套斜体") && attr.string.contains("展示名"),
+              "富文本水合应完整保留正文与别名")
+        check(roundTrippedInline == nestedInline,
+              "嵌套行内样式回写应无损还原，实际「\(roundTrippedInline)」")
+
+        let samples: [String] = [
+            "## 二级标题",
+            "- 第一项\n  - [x] 已完成子项\n3. 有序项",
+            "> [!TIP] 小贴士\n> 引用正文",
+            "| 名称 | 分值 |\n| :--- | ---: |\n| A | 10 |",
+            "```swift\nlet x = 1\n```",
+            "$$\nx^2 + y^2 = z^2\n$$",
+            "![示例图](assets/demo.png)",
+            "---"
+        ]
+        for sample in samples {
+            let draft = RichMarkdownCodec.parseBlock(sample)
+            let serialized = RichMarkdownCodec.serializeBlock(draft)
+            check(RichMarkdownCodec.parseBlock(serialized) == draft,
+                  "块级往返解析与序列化不一致：\(sample) -> \(serialized)")
+        }
+
+        let boldSample = "这是 **加粗** 文本"
+        let mdOff = RichMarkdownCodec.markdownOffset(forRichOffset: 4, in: boldSample)
+        let backRich = RichMarkdownCodec.richOffset(forMarkdownOffset: mdOff, in: boldSample)
+        check(mdOff == 6 && backRich == 4,
+              "UTF-16 富文本/源码偏移双向映射应精确，mdOff=\(mdOff), backRich=\(backRich)")
+
+        var tHeaders = ["A", "B"]
+        var tAligns: [TableColumnAlignment] = [.left, .left]
+        var tRows = [["1", "2"]]
+        let addedCol = RichMarkdownCodec.mutateTable(headers: tHeaders, alignments: tAligns, rows: tRows, mutation: .addColumn(after: 1))
+        tHeaders = addedCol.headers; tAligns = addedCol.alignments; tRows = addedCol.rows
+        let aligned = RichMarkdownCodec.mutateTable(headers: tHeaders, alignments: tAligns, rows: tRows, mutation: .align(column: 2, alignment: .right))
+        let updated = RichMarkdownCodec.mutateTable(headers: aligned.headers, alignments: aligned.alignments, rows: aligned.rows, mutation: .updateCell(row: 1, column: 2, text: "99"))
+        let tableSerialized = RichMarkdownCodec.serializeBlock(.table(headers: updated.headers, alignments: updated.alignments, rows: updated.rows))
+        check(tableSerialized.contains("---:") && tableSerialized.contains("99"),
+              "表格结构增删与对齐序列化应正确，实际：\n\(tableSerialized)")
+
+        // 2. Mounted WYSIWYG LiveMarkdownEditorView tests
+        func findInlineContainer(in view: NSView) -> InlineBlockEditorContainerView? {
+            if let container = view as? InlineBlockEditorContainerView { return container }
+            for sub in view.subviews {
+                if let found = findInlineContainer(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let suiteName = "com.lexinote.mac.selftest.wysiwyg"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsStore(defaults: defaults)
+        settings.showWelcome = false
+        settings.useMaterial = false
+        settings.defaultPresentation = .live
+        settings.editorDefaultMode = "live"
+        settings.editorShowTitle = false
+
+        let model = AppModel(settings: settings, inMemory: true, seedDemo: false)
+        let note = model.createNote(title: "所见即所得测试", content: "## 二级标题\n\n这是 **加粗** 文本\n\n- [ ] 待办任务", notebook: "测试")
+        model.openNote(note.id)
+
+        let session = LiveEditorSession()
+        session.lastDocumentText = note.content
+        session.noteTitle = note.displayTitle
+        session.showTitleHeader = false
+        let controller = EditorController()
+
+        let host = LiveEditorTestHostView(model: model,
+                                          noteID: note.id,
+                                          session: session,
+                                          controller: controller,
+                                          settings: settings)
+            .environment(\.lexiPalette, palette)
+        let hosting = NSHostingView(rootView: host)
+        let window = NSWindow(contentRect: NSRect(x: 160, y: 160, width: 760, height: 520),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.orderFrontRegardless()
+        window.makeKey()
+        defer { window.orderOut(nil); window.contentView = nil }
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.10))
+
+        // Activate H2 heading -> plain display without `## `
+        session.activateBlock(atLine: 0, in: model.note(note.id)?.content ?? "")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        if let headingContainer = findInlineContainer(in: hosting) {
+            let hTV = headingContainer.textView
+            check(hTV.string == "二级标题", "标题进入 WYSIWYG 编辑后不应显示 ## 源码前缀，实际「\(hTV.string)」")
+            window.makeFirstResponder(hTV)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            hTV.setSelectedRange(NSRange(location: (hTV.string as NSString).length, length: 0))
+            hTV.insertText("扩展", replacementRange: hTV.selectedRange())
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            check((model.note(note.id)?.content ?? "").hasPrefix("## 二级标题扩展"),
+                  "标题所见即所得编辑后应回写标准 Markdown 标题，实际「\(model.note(note.id)?.content ?? "")」")
+        } else {
+            failures.append("所见即所得编辑：未挂载标题编辑器")
+        }
+
+        // Activate rich paragraph -> no `**`, bold/italic toggle & raw source fallback
+        session.activateBlock(atLine: 2, in: model.note(note.id)?.content ?? "")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        if let pContainer = findInlineContainer(in: hosting) {
+            let pTV = pContainer.textView
+            check(pTV.string == "这是 加粗 文本", "段落进入 WYSIWYG 编辑后不应暴露 ** 符号，实际「\(pTV.string)」")
+            window.makeFirstResponder(pTV)
+            pTV.setSelectedRange(NSRange(location: 3, length: 2))
+            controller.apply(.bold)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            check((model.note(note.id)?.content ?? "").contains("这是 加粗 文本"),
+                  "取消加粗后应回写无 ** 语法的 Markdown，实际「\(model.note(note.id)?.content ?? "")」")
+
+            pTV.setSelectedRange(NSRange(location: 3, length: 2))
+            controller.apply(.italic)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            check((model.note(note.id)?.content ?? "").contains("这是 *加粗* 文本"),
+                  "应用斜体后应回写 *加粗*，实际「\(model.note(note.id)?.content ?? "")」")
+
+            session.toggleRawSource()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.10))
+            check(findInlineContainer(in: hosting)?.textView.string == "这是 *加粗* 文本",
+                  "切到单块源码后应显示原始 Markdown，实际「\(findInlineContainer(in: hosting)?.textView.string ?? "")」")
+            session.toggleRawSource()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.10))
+            check(findInlineContainer(in: hosting)?.textView.string == "这是 加粗 文本",
+                  "切回可视化后应恢复所见即所得文本，实际「\(findInlineContainer(in: hosting)?.textView.string ?? "")」")
+        } else {
+            failures.append("所见即所得编辑：未挂载段落编辑器")
+        }
+
+        // Activate visual todo list -> no `- [ ] ` prefix exposed inside editor
+        session.activateBlock(atLine: 4, in: model.note(note.id)?.content ?? "")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        if let todoContainer = findInlineContainer(in: hosting) {
+            check(todoContainer.textView.string == "待办任务",
+                  "待办项编辑不应暴露 `- [ ] ` 源码前缀，实际「\(todoContainer.textView.string)」")
+        } else {
+            failures.append("所见即所得编辑：未挂载列表项编辑器")
+        }
+
+        if failures.isEmpty { print("WYSIWYG_EDITOR_SELFTEST PASS") }
+        return failures
+    }
+
+    @MainActor
+    private static func runBatch1RegressionTests(baseRoot: URL) -> [String] {
+        var failures: [String] = []
+        func check(_ cond: @autoclosure () -> Bool, _ msg: String) {
+            if !cond() { failures.append("第一批回归：\(msg)") }
+        }
+
+        let batchRoot = baseRoot.appendingPathComponent("batch1-regression", isDirectory: true)
+        try? FileManager.default.removeItem(at: batchRoot)
+        defer { try? FileManager.default.removeItem(at: batchRoot) }
+
+        let suiteName = "com.lexinote.mac.selftest.batch1"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Empty / traversal path guard in deleteNotePermanently
+        let settings = SettingsStore(defaults: defaults)
+        settings.showWelcome = false
+        settings.useMaterial = false
+        let deleteRoot = batchRoot.appendingPathComponent("delete-safety", isDirectory: true)
+        let model = AppModel(settings: settings, storageRoot: deleteRoot, inMemory: false)
+        let safeNote = model.createNote(title: "保护笔记", content: "不应被误删", type: .markdown, notebook: "保护")
+        check(model.saveNoteNow(safeNote.id), "安全笔记应能保存")
+        let vaultDir = model.vaultFolder(model.vaults[0])
+        let safeFileURL = vaultDir.appendingPathComponent(model.note(safeNote.id)?.path ?? "")
+        check(FileManager.default.fileExists(atPath: safeFileURL.path), "安全笔记磁盘文件应存在")
+
+        let emptyPathNote = Note(vaultID: model.activeVaultID, notebook: "保护", title: "空路径待删", content: "空路径", path: "")
+        model.notes.append(emptyPathNote)
+        model.deleteNotePermanently(emptyPathNote.id)
+        check(FileManager.default.fileExists(atPath: vaultDir.path), "永久删除空路径笔记绝不能删除工作区目录")
+        check(FileManager.default.fileExists(atPath: safeFileURL.path), "永久删除空路径笔记绝不能波及同工作区文件")
+
+        let traversalNote = Note(vaultID: model.activeVaultID, notebook: "保护", title: "越界路径", content: "越界", path: "..")
+        model.notes.append(traversalNote)
+        model.deleteNotePermanently(traversalNote.id)
+        check(FileManager.default.fileExists(atPath: batchRoot.path), "永久删除 .. 路径绝不能删除父级目录")
+        check(FileManager.default.fileExists(atPath: safeFileURL.path), "永久删除 .. 路径后工作区文件应完好")
+
+        // 2. Symlinked storage root relative path computation
+        let realStoreDir = batchRoot.appendingPathComponent("real-symlink-target", isDirectory: true)
+        let linkStoreDir = batchRoot.appendingPathComponent("symlink-store", isDirectory: true)
+        try? FileManager.default.createDirectory(at: realStoreDir, withIntermediateDirectories: true)
+        try? FileManager.default.createSymbolicLink(at: linkStoreDir, withDestinationURL: realStoreDir)
+        let symSettings = SettingsStore(defaults: defaults)
+        symSettings.showWelcome = false
+        symSettings.useMaterial = false
+        let symModel = AppModel(settings: symSettings, storageRoot: linkStoreDir, inMemory: false)
+        let symNote = symModel.createNote(title: "符号链接笔记", content: "# 符号链接\n\n内容正常", type: .markdown, notebook: "符号目录")
+        check(symModel.saveNoteNow(symNote.id), "符号链接工作区笔记应能保存")
+        symModel.flushAll()
+        let symReloaded = AppModel(settings: symSettings, storageRoot: linkStoreDir, inMemory: false)
+        let symRestored = symReloaded.note(symNote.id)
+        check(symRestored?.path == "符号目录/符号链接笔记.md",
+              "符号链接工作区重载后相对路径应干净，实际「\(symRestored?.path ?? "nil")」")
+
+        // 3. Horizontal rule `---` leading note preservation vs genuine YAML frontmatter
+        let hrMarkdown = "---\n\n# Section 1\n\nImportant notes\n\n---\n\n# Section 2"
+        check(MarkdownParser.stripFrontmatter(hrMarkdown) == hrMarkdown,
+              "以 --- 分隔线开头的正文不应被 stripFrontmatter 误剥离")
+        let hrOutline = MarkdownParser.outline(hrMarkdown).map(\.title)
+        check(hrOutline == ["Section 1", "Section 2"],
+              "以 --- 开头的文档应保留全部标题大纲，实际 \(hrOutline)")
+        if let decodedRaw = NoteCodec.decode(text: hrMarkdown, relativePath: "hr-raw.md",
+                                             vaultID: "v1", fallbackNotebook: "笔记", fileDate: Date()) {
+            check(decodedRaw.content == hrMarkdown,
+                  "直接解码 --- 开头笔记不应丢失首段内容，实际「\(decodedRaw.content)」")
+        } else {
+            failures.append("第一批回归：未能解码以 --- 开头的 Markdown")
+        }
+        let encodedHrNote = Note(id: "note-hr-roundtrip", vaultID: "v1", notebook: "笔记",
+                                 title: "分隔线测试", content: hrMarkdown, path: "笔记/分隔线测试.md")
+        let encodedHrText = NoteCodec.encode(encodedHrNote)
+        if let decodedRoundTrip = NoteCodec.decode(text: encodedHrText, relativePath: "笔记/分隔线测试.md",
+                                                   vaultID: "v1", fallbackNotebook: "笔记", fileDate: Date()) {
+            check(decodedRoundTrip.id == "note-hr-roundtrip" && decodedRoundTrip.content == hrMarkdown,
+                  "--- 开头笔记 encode/decode 往返应完整保留分隔线与正文，实际「\(decodedRoundTrip.content)」")
+        } else {
+            failures.append("第一批回归：分隔线笔记往返解码失败")
+        }
+
+        // 4. Source mode findPrevious / findNext range clamping & wrap-around
+        let sourceTV = MarkdownSourceTextView()
+        sourceTV.string = "alpha beta alpha"
+        let sourceController = EditorController()
+        sourceController.textView = sourceTV
+        sourceTV.setSelectedRange(NSRange(location: 0, length: 0))
+        check(sourceController.findPrevious("alpha"), "选区在开头时 findPrevious 应回绕命中")
+        check(sourceTV.selectedRange().location == 11,
+              "选区在开头时 findPrevious 应回绕到末尾匹配，实际 \(sourceTV.selectedRange())")
+        check(sourceController.findPrevious("alpha"), "第二次 findPrevious 应向前命中第一处")
+        check(sourceTV.selectedRange().location == 0,
+              "第二次 findPrevious 应选中位置 0，实际 \(sourceTV.selectedRange())")
+        sourceTV.setSelectedRange(NSRange(location: 16, length: 0))
+        check(!sourceController.findPrevious("missing"), "未命中时 findPrevious 应安全返回 false")
+        sourceTV.string = ""
+        check(!sourceController.findPrevious("alpha") && !sourceController.findNext("alpha"),
+              "空文本上调用 findPrevious/findNext 应安全返回 false")
+
+        if failures.isEmpty { print("BATCH1_REGRESSION_SELFTEST PASS") }
+        return failures
+    }
+
+    @MainActor
+    private static func runBatch2SecuritySelfTests(baseRoot: URL) -> [String] {
+        var failures: [String] = []
+        func check(_ cond: @autoclosure () -> Bool, _ msg: String) {
+            if !cond() { failures.append("第二批安全回归：\(msg)") }
+        }
+
+        let secRoot = baseRoot.appendingPathComponent("batch2-security", isDirectory: true)
+        try? FileManager.default.removeItem(at: secRoot)
+        try? FileManager.default.createDirectory(at: secRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: secRoot) }
+
+        // 1. PluginAiService env var allowlist & SSRF hardening
+        let aiStorage = PluginStorage(storageRoot: secRoot.appendingPathComponent("ai-ssrf"), ephemeral: false)
+        defer { aiStorage.clearTestSecrets() }
+        let ai = PluginAiService(storage: aiStorage)
+        ai.envOverrides["AWS_SECRET_ACCESS_KEY"] = "aws-should-never-leak"
+        ai.envOverrides["DEEPSEEK_API_KEY"] = "sk-deepseek-allowed-env"
+
+        do {
+            _ = try ai.configure(pluginId: "ssrf.test", params: [
+                "action": "create",
+                "profileId": "badref",
+                "provider": "openai-compatible",
+                "baseUrl": "https://api.openai.com/v1",
+                "model": "gpt-4o-mini",
+                "credentialRef": "AWS_SECRET_ACCESS_KEY"
+            ])
+            failures.append("第二批安全回归：非白名单 credentialRef 应被拒绝")
+        } catch {}
+
+        check(!PluginAiService.isAllowedEnvCredentialRef("AWS_SECRET_ACCESS_KEY"),
+              "isAllowedEnvCredentialRef 必须拒绝 AWS_SECRET_ACCESS_KEY")
+        check(PluginAiService.isAllowedEnvCredentialRef("DEEPSEEK_API_KEY"),
+              "isAllowedEnvCredentialRef 应放行 DEEPSEEK_API_KEY")
+
+        for badUrl in [
+            "https://169.254.169.254/latest",
+            "https://metadata.google.internal/v1",
+            "http://192.168.1.10:8080/v1",
+            "http://10.0.0.1/v1",
+            "http://0.0.0.0:11434/v1"
+        ] {
+            do {
+                _ = try ai.configure(pluginId: "ssrf.test", params: [
+                    "action": "create",
+                    "provider": "openai-compatible",
+                    "baseUrl": badUrl,
+                    "model": "m",
+                    "apiKey": "sk-test-key-12345"
+                ])
+                failures.append("第二批安全回归：SSRF/非回环 HTTP URL 应被拒绝：\(badUrl)")
+            } catch {}
+        }
+        do {
+            _ = try ai.configure(pluginId: "ssrf.test", params: [
+                "action": "create",
+                "provider": "openai-compatible",
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "model": "llama3"
+            ])
+        } catch {
+            failures.append("第二批安全回归：本地回环 http://127.0.0.1 应保持可用：\(error.localizedDescription)")
+        }
+
+        // 2. PluginZip structural & symlink checks
+        func buildZipBytes(_ entries: [(name: String, data: Data)]) -> Data {
+            var crcTable = [UInt32](repeating: 0, count: 256)
+            for i in 0..<256 {
+                var c = UInt32(i)
+                for _ in 0..<8 { c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1) }
+                crcTable[i] = c
+            }
+            func crc32(_ d: Data) -> UInt32 {
+                var crc: UInt32 = 0xFFFFFFFF
+                for b in d { crc = crcTable[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8) }
+                return crc ^ 0xFFFFFFFF
+            }
+            func appendU16(_ out: inout Data, _ v: UInt16) {
+                var le = v.littleEndian; withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            func appendU32(_ out: inout Data, _ v: UInt32) {
+                var le = v.littleEndian; withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            var locals = Data()
+            var central = Data()
+            for item in entries {
+                let offset = UInt32(locals.count)
+                let nameData = Data(item.name.utf8)
+                let c = crc32(item.data)
+                let sz = UInt32(item.data.count)
+                let nl = UInt16(nameData.count)
+                appendU32(&locals, 0x04034B50)
+                appendU16(&locals, 20); appendU16(&locals, 0); appendU16(&locals, 0)
+                appendU16(&locals, 0); appendU16(&locals, 0)
+                appendU32(&locals, c); appendU32(&locals, sz); appendU32(&locals, sz)
+                appendU16(&locals, nl); appendU16(&locals, 0)
+                locals.append(nameData)
+                locals.append(item.data)
+
+                appendU32(&central, 0x02014B50)
+                appendU16(&central, 20); appendU16(&central, 20); appendU16(&central, 0)
+                appendU16(&central, 0); appendU16(&central, 0); appendU16(&central, 0)
+                appendU32(&central, c); appendU32(&central, sz); appendU32(&central, sz)
+                appendU16(&central, nl); appendU16(&central, 0); appendU16(&central, 0)
+                appendU16(&central, 0); appendU16(&central, 0); appendU32(&central, 0)
+                appendU32(&central, offset)
+                central.append(nameData)
+            }
+            var out = Data()
+            out.append(locals)
+            let cdOffset = UInt32(out.count)
+            let cdSize = UInt32(central.count)
+            out.append(central)
+            appendU32(&out, 0x06054B50)
+            appendU16(&out, 0); appendU16(&out, 0)
+            appendU16(&out, UInt16(entries.count)); appendU16(&out, UInt16(entries.count))
+            appendU32(&out, cdSize); appendU32(&out, cdOffset); appendU16(&out, 0)
+            return out
+        }
+
+        let validManifestData = Data(#"{"format":"lexinote-plugin","formatVersion":1,"id":"batch2.zip.test","name":"Zip Test","version":"1.0.0","apiVersion":"1.0","main":"main.js","capabilities":["ui.commands","ui.views","vault.read"]}"#.utf8)
+        let goodZip = buildZipBytes([("manifest.json", validManifestData), ("main.js", Data("module.exports={};".utf8))])
+        check((try? PluginZip.readEntries(fromArchiveData: goodZip).count) == 2, "合法 ZIP 应能通过校验")
+
+        // LFH vs CD name mismatch
+        let baseMismatch = buildZipBytes([("manifest.json", validManifestData), ("subdir/good.js", Data("x".utf8))])
+        if let hit = baseMismatch.range(of: Data("subdir/good.js".utf8)) {
+            var tampered = baseMismatch
+            tampered.replaceSubrange(hit, with: Data("../../evil.js".utf8))
+            do {
+                _ = try PluginZip.readEntries(fromArchiveData: tampered)
+                failures.append("第二批安全回归：LFH 与 CD 文件名不一致的 ZIP 应被拒绝")
+            } catch {}
+        }
+
+        // Case-insensitive duplicates
+        let dupZip = buildZipBytes([("manifest.json", validManifestData), ("Main.js", Data("a".utf8)), ("main.js", Data("b".utf8))])
+        do {
+            _ = try PluginZip.readEntries(fromArchiveData: dupZip)
+            failures.append("第二批安全回归：大小写冲突的重复 ZIP 路径应被拒绝")
+        } catch {}
+
+        // Trailing bytes after EOCD
+        var trailerZip = goodZip
+        trailerZip.append(contentsOf: [0xDE, 0xAD, 0xBE, 0xEF])
+        do {
+            _ = try PluginZip.readEntries(fromArchiveData: trailerZip)
+            failures.append("第二批安全回归：EOCD 末尾附加脏数据的 ZIP 应被拒绝")
+        } catch {}
+
+        // Symlink inside directory plugin install
+        let dirWithSymlink = secRoot.appendingPathComponent("dir-symlink", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dirWithSymlink, withIntermediateDirectories: true)
+        try? validManifestData.write(to: dirWithSymlink.appendingPathComponent("manifest.json"))
+        let secretOutside = secRoot.appendingPathComponent("outside-secret.txt")
+        try? Data("SECRET".utf8).write(to: secretOutside)
+        try? FileManager.default.createSymbolicLink(at: dirWithSymlink.appendingPathComponent("leak.js"), withDestinationURL: secretOutside)
+        do {
+            _ = try PluginZip.readEntries(fromDirectory: dirWithSymlink)
+            failures.append("第二批安全回归：readEntries(fromDirectory:) 应拒绝符号链接")
+        } catch {}
+
+        // 3. PluginManager overwrite reset + RPC ownership / workspace.snapshot gating
+        let suiteName = "com.lexinote.mac.selftest.batch2"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let pSettings = SettingsStore(defaults: defaults)
+        pSettings.showWelcome = false; pSettings.useMaterial = false
+        let pmRoot = secRoot.appendingPathComponent("pm", isDirectory: true)
+        let manager = PluginManager(ephemeral: false, storageRoot: pmRoot)
+        defer { manager.clearTestSecrets() }
+        let pModel = AppModel(settings: pSettings, storageRoot: pmRoot, inMemory: false, plugins: manager)
+        _ = pModel.createNote(title: "工作区隐私", content: "# Secret", notebook: "笔记")
+
+        final class AsyncRec { var done = false; var failures: [String] = [] }
+        let rec = AsyncRec()
+        Task { @MainActor in
+            defer { rec.done = true }
+            do {
+                let mData = Data(#"{"format":"lexinote-plugin","formatVersion":1,"id":"batch2.reinstall","name":"Reinstall","version":"1.0.0","apiVersion":"1.0","main":"main.js","capabilities":["vault.read","ui.commands","ui.views","workspace.views","ai.inference"]}"#.utf8)
+                let z1 = secRoot.appendingPathComponent("r1.zip")
+                let z2 = secRoot.appendingPathComponent("r2.zip")
+                try buildZipBytes([("manifest.json", mData), ("main.js", Data("module.exports={v:1};".utf8))]).write(to: z1)
+                try buildZipBytes([("manifest.json", mData), ("main.js", Data("module.exports={v:2};".utf8))]).write(to: z2)
+
+                _ = try await manager.installFromZip(url: z1)
+                manager.setCapability(PluginCapability.workspaceViews.rawValue, granted: true, for: "batch2.reinstall")
+                manager.setCapability(PluginCapability.uiCommands.rawValue, granted: true, for: "batch2.reinstall")
+                manager.setCapability(PluginCapability.uiViews.rawValue, granted: true, for: "batch2.reinstall")
+                try await manager.enable(pluginId: "batch2.reinstall")
+                if let session = manager.session(for: "batch2.reinstall") {
+                    let rpc = PluginRpcDispatcher(manager: manager, storage: manager.storage, aiService: manager.aiService)
+                    let snapRaw = await rpc.handleRaw(
+                        #"{"protocol":1,"id":"s1","pluginId":"batch2.reinstall","token":""# + session.token + #"","method":"workspace.snapshot","params":"{}"}"#,
+                        sessionPluginId: "batch2.reinstall",
+                        expectedToken: session.token
+                    )
+                    if let snapData = snapRaw.data(using: .utf8),
+                       let snapObj = try? JSONSerialization.jsonObject(with: snapData) as? [String: Any],
+                       let resultObj = snapObj["result"] as? [String: Any],
+                       let files = resultObj["files"] as? [[String: Any]] {
+                        if !files.isEmpty {
+                            rec.failures.append("无 vault.read 时 workspace.snapshot.files 应为空")
+                        }
+                    }
+                    for crossMethod in ["commands.unregister", "views.unregister", "views.open"] {
+                        let crossRaw = await rpc.handleRaw(
+                            #"{"protocol":1,"id":"c1","pluginId":"batch2.reinstall","token":""# + session.token + #"","method":""# + crossMethod + #"","params":"{\"id\":\"other.plugin:target\"}"}"#,
+                            sessionPluginId: "batch2.reinstall",
+                            expectedToken: session.token
+                        )
+                        if !crossRaw.contains(PluginErrorCode.permissionDenied) {
+                            rec.failures.append("\(crossMethod) 跨插件 ID 应返回 E_PERMISSION_DENIED")
+                        }
+                    }
+                } else {
+                    rec.failures.append("batch2.reinstall 启用后应生成 session")
+                }
+
+                try manager.saveAiProfile(
+                    pluginId: "batch2.reinstall",
+                    profile: PluginAiProfile(profileId: "p1", name: "DS", provider: "openai-compatible", baseUrl: "https://api.deepseek.com", model: "deepseek-chat", maxTokens: 1024, temperature: 0.3),
+                    apiKey: "sk-must-be-wiped-on-overwrite"
+                )
+                if !manager.aiHasSecret(pluginId: "batch2.reinstall", profileId: "p1") {
+                    rec.failures.append("覆盖测试前应已写入 AI 密钥")
+                }
+
+                // Overwrite same ID with changed JS bytes
+                let overwritten = try await manager.installFromZip(url: z2)
+                if overwritten.state != .installed ||
+                   !manager.capabilityGrant(for: "batch2.reinstall").granted.isEmpty ||
+                   manager.isEnabled("batch2.reinstall") ||
+                   manager.aiHasSecret(pluginId: "batch2.reinstall", profileId: "p1") {
+                    rec.failures.append("同名不同内容插件覆盖后必须重置权限、启用态和 AI 密钥")
+                }
+            } catch {
+                rec.failures.append("插件权限/覆盖回归异常：\(error.localizedDescription)")
+            }
+        }
+        let pmDeadline = Date().addingTimeInterval(15)
+        while !rec.done && Date() < pmDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        check(rec.done, "插件覆写/权限回归应在 15 秒内完成")
+        failures.append(contentsOf: rec.failures)
+
+        // 4. LibraryStore & AppModel JSON Backup sanitization
+        check(pModel.library.sanitizeFolder("..") == "笔记" && pModel.library.sanitizeFolder(" . ") == "笔记",
+              "sanitizeFolder 必须拒绝 .. 与 .")
+        check(!LibraryStore.isSafeDocumentID("../evil") && LibraryStore.isSafeDocumentID("map-safe_1"),
+              "isSafeDocumentID 应拒绝路径穿越并接受安全 ID")
+
+        let craftedBackup: [String: Any] = [
+            "version": 1,
+            "vaults": [[
+                "id": "../bad-vault",
+                "name": "..",
+                "detail": "crafted",
+                "createdAt": 1700000000,
+                "folderPath": "/etc"
+            ]],
+            "notes": [[
+                "id": "../bad-note",
+                "vaultID": "../bad-vault",
+                "notebook": "..",
+                "type": "markdown",
+                "level": "study",
+                "title": "Poison",
+                "content": "hello",
+                "tags": [],
+                "properties": [],
+                "pinned": false,
+                "favorite": false,
+                "createdAt": 1700000000,
+                "updatedAt": 1700000000,
+                "path": "../../outside.md"
+            ]]
+        ]
+        let backupURL = secRoot.appendingPathComponent("crafted-backup.json")
+        if let bData = try? JSONSerialization.data(withJSONObject: craftedBackup) {
+            try? bData.write(to: backupURL)
+            _ = pModel.ingestExternalFiles([backupURL], includeJsonBackups: true, sourceLabel: "test")
+            check(!pModel.vaults.contains(where: { $0.folderPath == "/etc" }),
+                  "JSON 备份导入绝不能采信恶意 folderPath")
+            check(pModel.notes.contains(where: {
+                $0.title == "Poison" && LibraryStore.isSafeDocumentID($0.id) &&
+                !$0.path.contains("..") && !FileManager.default.fileExists(atPath: pmRoot.deletingLastPathComponent().appendingPathComponent("outside.md").path)
+            }), "JSON 备份导入应重置恶意 note.id / note.path")
+        }
+
+        // 5. MarkdownParser external scheme allowlist & PDF offline CSP/symlink image checks
+        check(MarkdownParser.isSafeExternalURL(URL(string: "https://example.com")!) &&
+              MarkdownParser.isSafeExternalURL(URL(string: "http://example.com")!) &&
+              MarkdownParser.isSafeExternalURL(URL(string: "mailto:hi@example.com")!),
+              "http/https/mailto 链接应被放行")
+        check(!MarkdownParser.isSafeExternalURL(URL(string: "file:///etc/passwd")!) &&
+              !MarkdownParser.isSafeExternalURL(URL(string: "smb://10.0.0.1/share")!) &&
+              !MarkdownParser.isSafeExternalURL(URL(string: "javascript:alert(1)")!),
+              "file/smb/javascript 等危险链接协议必须拦截")
+
+        let pdfVault = secRoot.appendingPathComponent("pdf-vault", isDirectory: true)
+        try? FileManager.default.createDirectory(at: pdfVault, withIntermediateDirectories: true)
+        let outsideImg = secRoot.appendingPathComponent("outside.png")
+        let validPng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        try? validPng.write(to: outsideImg)
+        try? validPng.write(to: pdfVault.appendingPathComponent("inside.png"))
+        try? Data("plain-secret".utf8).write(to: pdfVault.appendingPathComponent("notes.txt"))
+        try? FileManager.default.createSymbolicLink(at: pdfVault.appendingPathComponent("escape.png"), withDestinationURL: outsideImg)
+
+        let pdfNote = Note(
+            id: "pdf-sec",
+            vaultID: "v",
+            notebook: "笔记",
+            title: "PDF 安全验证",
+            content: "![remote](https://evil.example/track.png)\n\n![sym](escape.png)\n\n![txt](notes.txt)\n\n![ok](inside.png)"
+        )
+        let html = LexiPdfExportService.shared.buildExportHtml(note: pdfNote, vaultURL: pdfVault, inlineAssetsForPdf: true)
+        check(html.contains("http-equiv=\"Content-Security-Policy\"") && html.contains("default-src 'none'"),
+              "离线 PDF 导出 HTML 必须包含严格离线 CSP")
+        check(!html.contains("https://evil.example/track.png"),
+              "离线 PDF 导出不得发出外网图片请求")
+        check(!html.contains("plain-secret") && !html.contains("escape.png") && html.contains("data:image/png;base64,"),
+              "PDF 导出不得内联符号链接越界文件或非图片文件，但应正常内联合法本地 PNG")
+
+        if failures.isEmpty { print("BATCH2_SECURITY_SELFTEST PASS") }
+        return failures
+    }
+
+    @MainActor
+    private static func runBatch3ParitySelfTests(baseRoot: URL) -> [String] {
+        var failures: [String] = []
+        func check(_ cond: @autoclosure () -> Bool, _ msg: String) {
+            if !cond() { failures.append("第三批跨平台对齐：\(msg)") }
+        }
+
+        let parityRoot = baseRoot.appendingPathComponent("batch3-parity", isDirectory: true)
+        try? FileManager.default.removeItem(at: parityRoot)
+        try? FileManager.default.createDirectory(at: parityRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parityRoot) }
+
+        let suiteName = "com.lexinote.mac.selftest.batch3"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsStore(defaults: defaults)
+        settings.showWelcome = false
+        settings.useMaterial = false
+        let manager = PluginManager(ephemeral: true, storageRoot: parityRoot.appendingPathComponent("plugin-store", isDirectory: true))
+        defer { manager.clearTestSecrets() }
+        let model = AppModel(settings: settings, storageRoot: parityRoot, inMemory: false, plugins: manager)
+        let srcNote = model.createNote(
+            title: "导图源笔记",
+            content: "# 第一章\n## 知识点\n- 要点一",
+            type: .markdown,
+            notebook: "学习"
+        )
+        _ = model.saveNoteNow(srcNote.id)
+
+        let pluginDir = parityRoot.appendingPathComponent("parity-plugin-src", isDirectory: true)
+        let pluginZip = parityRoot.appendingPathComponent("parity-plugin.zip")
+        try? FileManager.default.createDirectory(at: pluginDir, withIntermediateDirectories: true)
+
+        let manifestJson = """
+        {
+          "id": "batch3.parity",
+          "name": "Batch3 Parity",
+          "version": "1.0.0",
+          "minAppVersion": "1.0.0",
+          "main": "main.js"
+        }
+        """
+        let mainJs = """
+        const { Plugin, Platform } = require('obsidian');
+        module.exports = class ParityPlugin extends Plugin {
+          async onload() {
+            globalThis.__batch3Platform = Platform;
+            globalThis.__batch3CheckTrace = [];
+            this.addCommand({
+              id: 'probe-check',
+              name: 'Probe CheckCallback',
+              checkCallback(checking) {
+                globalThis.__batch3CheckTrace.push(checking);
+                return true;
+              }
+            });
+          }
+        };
+        """
+
+        final class ParityRecorder {
+            var done = false
+            var failures: [String] = []
+        }
+        let rec = ParityRecorder()
+
+        Task { @MainActor in
+            defer { rec.done = true }
+            do {
+                try manifestJson.write(to: pluginDir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+                try mainJs.write(to: pluginDir.appendingPathComponent("main.js"), atomically: true, encoding: .utf8)
+                let zipProc = Process()
+                zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+                zipProc.arguments = [
+                    "-q", "-j", pluginZip.path,
+                    pluginDir.appendingPathComponent("manifest.json").path,
+                    pluginDir.appendingPathComponent("main.js").path
+                ]
+                try zipProc.run()
+                zipProc.waitUntilExit()
+                guard zipProc.terminationStatus == 0 else {
+                    rec.failures.append("无法打包 Batch3 测试插件 ZIP")
+                    return
+                }
+
+                _ = try await manager.installFromZip(url: pluginZip)
+                manager.setCapability(PluginCapability.uiCommands.rawValue, granted: true, for: "batch3.parity")
+                manager.setCapability(PluginCapability.vaultWrite.rawValue, granted: true, for: "batch3.parity")
+                try await manager.enable(pluginId: "batch3.parity")
+
+                guard let session = manager.session(for: "batch3.parity") else {
+                    rec.failures.append("batch3.parity 启用后缺少 session")
+                    return
+                }
+                let rpc = PluginRpcDispatcher(manager: manager, storage: manager.storage, aiService: manager.aiService)
+
+                func callRpc(_ method: String, params: [String: Any] = [:]) async -> [String: Any] {
+                    let paramsData = (try? JSONSerialization.data(withJSONObject: params)) ?? Data("{}".utf8)
+                    let paramsStr = String(data: paramsData, encoding: .utf8) ?? "{}"
+                    let reqObj: [String: Any] = [
+                        "protocol": PluginProtocol.version,
+                        "id": "r-\(UUID().uuidString.prefix(8))",
+                        "pluginId": "batch3.parity",
+                        "token": session.token,
+                        "method": method,
+                        "params": paramsStr
+                    ]
+                    guard let reqData = try? JSONSerialization.data(withJSONObject: reqObj),
+                          let raw = String(data: reqData, encoding: .utf8) else {
+                        return [:]
+                    }
+                    let respRaw = await rpc.handleRaw(raw, sessionPluginId: "batch3.parity", expectedToken: session.token)
+                    guard let respData = respRaw.data(using: .utf8),
+                          let respObj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
+                        return [:]
+                    }
+                    return respObj
+                }
+
+                func decodeResult(_ resp: [String: Any]) -> Any? {
+                    guard (resp["ok"] as? Bool) == true,
+                          let resultStr = resp["result"] as? String,
+                          let data = resultStr.data(using: .utf8) else {
+                        return nil
+                    }
+                    return try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+                }
+
+                func errorCode(_ resp: [String: Any]) -> String {
+                    (resp["error"] as? [String: Any])?["code"] as? String ?? ""
+                }
+
+                // 1. Verify runtime Platform flags + checkCallback execution order
+                let platformAny = try? await session.webView.callAsyncJavaScript(
+                    "return { isMacOS: Boolean(globalThis.__batch3Platform && globalThis.__batch3Platform.isMacOS), isDesktop: Boolean(globalThis.__batch3Platform && globalThis.__batch3Platform.isDesktop), isHarmonyOS: Boolean(globalThis.__batch3Platform && globalThis.__batch3Platform.isHarmonyOS) };",
+                    arguments: [:],
+                    in: nil,
+                    contentWorld: .page
+                )
+                if let pDict = platformAny as? [String: Any] {
+                    if (pDict["isMacOS"] as? Bool) != true || (pDict["isDesktop"] as? Bool) != true || (pDict["isHarmonyOS"] as? Bool) != false {
+                        rec.failures.append("macOS 插件运行时 Platform 标识错误：\(pDict)")
+                    }
+                } else {
+                    rec.failures.append("未能读取 macOS 运行时 Platform")
+                }
+
+                _ = await session.runCommand(qualifiedId: "batch3.parity:probe-check")
+                let traceAny = try? await session.webView.callAsyncJavaScript(
+                    "return globalThis.__batch3CheckTrace || [];",
+                    arguments: [:],
+                    in: nil,
+                    contentWorld: .page
+                )
+                if let trace = traceAny as? [Bool], trace != [true, false] {
+                    rec.failures.append("checkCallback 调用顺序错误，期望 [true, false]，实际 \(trace)")
+                }
+
+                // 2. Security gate: mindmap.create(fromNoteId) requires vault.read
+                let fromNoteDenied = await callRpc("mindmap.create", params: ["fromNoteId": srcNote.id])
+                if errorCode(fromNoteDenied) != PluginErrorCode.permissionDenied {
+                    rec.failures.append("无 vault.read 时 mindmap.create(fromNoteId) 应返回 E_PERMISSION_DENIED，实际 \(errorCode(fromNoteDenied))")
+                }
+
+                // Grant vault.read & workspace.views & editor.read for parity tests
+                manager.setCapability(PluginCapability.vaultRead.rawValue, granted: true, for: "batch3.parity")
+                manager.setCapability(PluginCapability.workspaceViews.rawValue, granted: true, for: "batch3.parity")
+
+                // Cross-vault check
+                let crossVault = await callRpc("mindmap.list", params: ["vaultId": "other-vault-id"])
+                if errorCode(crossVault) != PluginErrorCode.vaultForbidden {
+                    rec.failures.append("跨工作区 mindmap.list 应返回 E_VAULT_FORBIDDEN")
+                }
+
+                // Unsafe doc ID check
+                let unsafeId = await callRpc("mindmap.delete", params: ["id": "../evil"])
+                if errorCode(unsafeId) != PluginErrorCode.invalidArgument {
+                    rec.failures.append("非法导图 id 应返回 E_INVALID_ARGUMENT")
+                }
+
+                // 3. MindMap CRUD + open parity
+                let mmFromNote = await callRpc("mindmap.create", params: ["fromNoteId": srcNote.id, "open": false])
+                guard let mmObj = decodeResult(mmFromNote) as? [String: Any],
+                      let mmId = mmObj["id"] as? String else {
+                    rec.failures.append("mindmap.create(fromNoteId) 失败：\(mmFromNote)")
+                    return
+                }
+                let mmNodes = mmObj["nodes"] as? [[String: Any]] ?? []
+                if mmNodes.count < 3 {
+                    rec.failures.append("mindmap.create(fromNoteId) 应解析标题生成节点，实际 \(mmNodes.count)")
+                }
+
+                let mmList = decodeResult(await callRpc("mindmap.list")) as? [[String: Any]] ?? []
+                if !mmList.contains(where: { ($0["id"] as? String) == mmId }) {
+                    rec.failures.append("mindmap.list 未包含新建导图")
+                }
+                let mmGot = decodeResult(await callRpc("mindmap.get", params: ["id": mmId])) as? [String: Any]
+                if (mmGot?["id"] as? String) != mmId {
+                    rec.failures.append("mindmap.get 返回不匹配")
+                }
+                let mmUpdated = decodeResult(await callRpc("mindmap.update", params: [
+                    "id": mmId,
+                    "title": "更新后的导图",
+                    "layoutKind": "both"
+                ])) as? [String: Any]
+                if (mmUpdated?["title"] as? String) != "更新后的导图" || (mmUpdated?["layoutKind"] as? String) != "balanced" {
+                    rec.failures.append("mindmap.update 未正确更新标题或布局")
+                }
+                if (decodeResult(await callRpc("mindmap.open", params: ["id": mmId])) as? Bool) != true ||
+                   !model.openTabs.contains(where: { $0.kind == .map && $0.refID == mmId }) {
+                    rec.failures.append("mindmap.open 应在工作区打开标签页")
+                }
+                if (decodeResult(await callRpc("mindmap.delete", params: ["id": mmId])) as? Bool) != true ||
+                   model.map(mmId) != nil {
+                    rec.failures.append("mindmap.delete 应删除导图")
+                }
+
+                // 4. Canvas CRUD + open parity
+                let cvCreatedResp = await callRpc("canvas.create", params: [
+                    "title": "Parity白板",
+                    "cards": [
+                        ["id": "c1", "title": "卡片A", "body": "内容A"],
+                        ["id": "c2", "title": "卡片B", "content": "内容B"]
+                    ],
+                    "edges": [
+                        ["fromCardId": "c1", "toCardId": "c2", "label": "关联"]
+                    ],
+                    "open": false
+                ])
+                guard let cvObj = decodeResult(cvCreatedResp) as? [String: Any],
+                      let cvId = cvObj["id"] as? String else {
+                    rec.failures.append("canvas.create 失败：\(cvCreatedResp)")
+                    return
+                }
+                let cvList = decodeResult(await callRpc("canvas.list")) as? [[String: Any]] ?? []
+                if !cvList.contains(where: { ($0["id"] as? String) == cvId }) {
+                    rec.failures.append("canvas.list 未包含新建白板")
+                }
+                let cvGot = decodeResult(await callRpc("canvas.get", params: ["title": "Parity白板"])) as? [String: Any]
+                if (cvGot?["id"] as? String) != cvId {
+                    rec.failures.append("canvas.get 按 title 查询失败")
+                }
+                let cvUpdated = decodeResult(await callRpc("canvas.update", params: [
+                    "id": cvId,
+                    "title": "更新白板",
+                    "cards": [["id": "c3", "title": "新卡片", "body": "新正文"]],
+                    "edges": []
+                ])) as? [String: Any]
+                if (cvUpdated?["title"] as? String) != "更新白板" ||
+                   ((cvUpdated?["cards"] as? [[String: Any]])?.count ?? 0) != 1 {
+                    rec.failures.append("canvas.update 未正确更新白板")
+                }
+                if (decodeResult(await callRpc("canvas.open", params: ["id": cvId])) as? Bool) != true ||
+                   !model.openTabs.contains(where: { $0.kind == .canvas && $0.refID == cvId }) {
+                    rec.failures.append("canvas.open 应在工作区打开标签页")
+                }
+                if (decodeResult(await callRpc("canvas.delete", params: ["id": cvId])) as? Bool) != true ||
+                   model.canvas(cvId) != nil {
+                    rec.failures.append("canvas.delete 应删除白板")
+                }
+
+                // 5. settings.get / settings.set parity
+                guard let initialSet = decodeResult(await callRpc("settings.get")) as? [String: Any] else {
+                    rec.failures.append("settings.get 应返回对象")
+                    return
+                }
+                if initialSet["theme"] == nil || initialSet["appearance"] == nil || initialSet["editor"] == nil || initialSet["interface"] == nil {
+                    rec.failures.append("settings.get 缺少标准字段")
+                }
+                let updatedSet = decodeResult(await callRpc("settings.set", params: [
+                    "theme": "dark",
+                    "fontSize": 21,
+                    "interfaceZoom": 120,
+                    "editorLimitWidth": false,
+                    "accent": "青"
+                ])) as? [String: Any]
+                let upApp = updatedSet?["appearance"] as? [String: Any]
+                let upEd = updatedSet?["editor"] as? [String: Any]
+                let upIface = updatedSet?["interface"] as? [String: Any]
+                if settings.appearance != .dark || Int(settings.editorFontSize.rounded()) != 21 ||
+                   Int(settings.interfaceZoom.rounded()) != 120 || settings.limitEditorWidth != false ||
+                   (upApp?["fontSize"] as? Int) != 21 || (upEd?["limitWidth"] as? Bool) != false ||
+                   (upIface?["zoom"] as? Int) != 120 {
+                    rec.failures.append("settings.set 未同步修改 SettingsStore 与返回值")
+                }
+
+                // 6. commands.listHost / commands.executeHost parity & capability gates
+                let hostCmds = decodeResult(await callRpc("commands.listHost")) as? [[String: Any]] ?? []
+                let hostIds = Set(hostCmds.compactMap { $0["id"] as? String })
+                if hostIds.isEmpty || hostIds.contains("reveal-file") || hostIds.contains("copy-path") ||
+                   hostIds.contains("delete-file") || hostIds.contains("export-pdf") || hostIds.contains("backup") {
+                    rec.failures.append("commands.listHost 必须暴露安全宿主命令并过滤敏感命令")
+                }
+                let blockedCmdResp = await callRpc("commands.executeHost", params: ["id": "reveal-file"])
+                if errorCode(blockedCmdResp) != PluginErrorCode.permissionDenied {
+                    rec.failures.append("commands.executeHost 调用敏感命令 reveal-file 应返回 E_PERMISSION_DENIED")
+                }
+                let convertDenied = await callRpc("commands.executeHost", params: ["id": "convert"])
+                if errorCode(convertDenied) != PluginErrorCode.permissionDenied {
+                    rec.failures.append("缺少 editor.read 时 commands.executeHost(convert) 应返回 E_PERMISSION_DENIED")
+                }
+                let notesCountBefore = model.notes.count
+                manager.setCapability(PluginCapability.vaultWrite.rawValue, granted: false, for: "batch3.parity")
+                let mutCmdDenied = await callRpc("commands.executeHost", params: ["id": "new"])
+                if errorCode(mutCmdDenied) != PluginErrorCode.permissionDenied || model.notes.count != notesCountBefore {
+                    rec.failures.append("缺少 vault.write 时 commands.executeHost(new) 应返回 E_PERMISSION_DENIED")
+                }
+
+                let themeCmdOk = decodeResult(await callRpc("commands.executeHost", params: ["id": "light"])) as? [String: Any]
+                if (themeCmdOk?["ok"] as? Bool) != true || settings.appearance != .light {
+                    rec.failures.append("commands.executeHost(light) 应切换到浅色外观")
+                }
+
+                manager.setCapability(PluginCapability.vaultWrite.rawValue, granted: true, for: "batch3.parity")
+                let newNoteCmdOk = decodeResult(await callRpc("commands.executeHost", params: ["id": "new", "title": "命令新建笔记"])) as? [String: Any]
+                if (newNoteCmdOk?["ok"] as? Bool) != true || !model.notes.contains(where: { $0.title == "命令新建笔记" }) {
+                    rec.failures.append("授予 vault.write 后 commands.executeHost(new) 应创建笔记")
+                }
+
+                await manager.uninstall(pluginId: "batch3.parity")
+            } catch {
+                rec.failures.append("Batch3 自测异常：\(error.localizedDescription)")
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(15)
+        while !rec.done && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        check(rec.done, "Batch3 异步回归应在 15 秒内完成")
+        failures.append(contentsOf: rec.failures)
+
+        if failures.isEmpty { print("BATCH3_PARITY_SELFTEST PASS") }
         return failures
     }
 }

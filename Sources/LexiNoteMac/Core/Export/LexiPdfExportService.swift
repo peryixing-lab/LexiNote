@@ -24,13 +24,17 @@ private final class LexiPdfSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        guard let base = lexiMathDir?.standardizedFileURL else {
+        guard let base = lexiMathDir?.resolvingSymlinksInPath().standardizedFileURL else {
             urlSchemeTask.didFailWithError(NSError(domain: "LexiPdf", code: 404))
             return
         }
+        let basePrefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
         let relative = String(path.drop(while: { $0 == "/" })).removingPercentEncoding ?? String(path.drop(while: { $0 == "/" }))
-        let target = base.appendingPathComponent(relative).standardizedFileURL
-        guard target.path == base.path || target.path.hasPrefix(base.path + "/"),
+        let target = base.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
+        var isDir: ObjCBool = false
+        guard target.path.hasPrefix(basePrefix),
+              FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir),
+              !isDir.boolValue,
               let data = try? Data(contentsOf: target) else {
             urlSchemeTask.didFailWithError(NSError(domain: "LexiPdf", code: 404))
             return
@@ -263,6 +267,20 @@ final class LexiPdfExportService: NSObject, WKNavigationDelegate {
         }
     }
 
+    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let key = ObjectIdentifier(webView)
+            if let cont = self.activeContinuations.removeValue(forKey: key) {
+                cont.resume(throwing: NSError(
+                    domain: "LexiPdf",
+                    code: 500,
+                    userInfo: [NSLocalizedDescriptionKey: "WebKit 渲染进程异常终止，PDF 导出已中止"]
+                ))
+            }
+        }
+    }
+
     // MARK: HTML generation
 
     func buildExportHtml(note: Note, vaultURL: URL?, inlineAssetsForPdf: Bool) -> String {
@@ -279,9 +297,15 @@ final class LexiPdfExportService: NSObject, WKNavigationDelegate {
             metaItems.append("标签：" + note.tags.map { "#\(escapeHtml($0))" }.joined(separator: " "))
         }
 
-        let bodyHtml = blocks.map { renderBlock($0, vaultURL: vaultURL, noteRelativePath: note.path) }.joined(separator: "\n")
+        let bodyHtml = blocks.map {
+            renderBlock($0, vaultURL: vaultURL, noteRelativePath: note.path, offlineOnly: inlineAssetsForPdf)
+        }.joined(separator: "\n")
+        let cspMeta = inlineAssetsForPdf
+            ? "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: lexi-pdf:; style-src 'unsafe-inline' lexi-pdf:; script-src 'unsafe-inline' lexi-pdf:; font-src data: lexi-pdf:;\">"
+            : ""
         let mathHead = inlineAssetsForPdf
             ? """
+              \(cspMeta)
               <link rel="stylesheet" href="lexi-pdf://app/katex/katex.min.css">
               <script src="lexi-pdf://app/katex/katex.min.js"></script>
               <script src="lexi-pdf://app/svg/config.js"></script>
@@ -601,7 +625,7 @@ final class LexiPdfExportService: NSObject, WKNavigationDelegate {
         """
     }
 
-    private func renderBlock(_ block: MDBlock, vaultURL: URL?, noteRelativePath: String) -> String {
+    private func renderBlock(_ block: MDBlock, vaultURL: URL?, noteRelativePath: String, offlineOnly: Bool = true) -> String {
         switch block.kind {
         case .heading(let level, let content, _):
             let clamped = min(max(level, 1), 6)
@@ -624,7 +648,9 @@ final class LexiPdfExportService: NSObject, WKNavigationDelegate {
             }
             return "<ul>\(rows.joined())</ul>"
         case .quote(let inner, let callout):
-            let innerHtml = inner.map { renderBlock($0, vaultURL: vaultURL, noteRelativePath: noteRelativePath) }.joined(separator: "\n")
+            let innerHtml = inner.map {
+                renderBlock($0, vaultURL: vaultURL, noteRelativePath: noteRelativePath, offlineOnly: offlineOnly)
+            }.joined(separator: "\n")
             if let callout {
                 let kindLabel = escapeHtml(callout.kind.rawValue.uppercased())
                 let titleHtml = (!callout.title.isEmpty && callout.title != callout.kind.label)
@@ -649,7 +675,7 @@ final class LexiPdfExportService: NSObject, WKNavigationDelegate {
             let fallback = escapeHtml(LatexRenderer.unicode(formula))
             return "<div class=\"math-block\"><div data-tex=\"\(escapeHtmlAttribute(formula))\" data-display=\"1\">\(fallback)</div></div>"
         case .image(let alt, let source):
-            guard let imgSrc = resolveImageSource(source, vaultURL: vaultURL, noteRelativePath: noteRelativePath) else {
+            guard let imgSrc = resolveImageSource(source, vaultURL: vaultURL, noteRelativePath: noteRelativePath, offlineOnly: offlineOnly) else {
                 return "<p>[图片：\(escapeHtml(alt.isEmpty ? source : alt))]</p>"
             }
             let caption = alt.isEmpty ? "" : "<figcaption>\(escapeHtml(alt))</figcaption>"
@@ -694,35 +720,49 @@ final class LexiPdfExportService: NSObject, WKNavigationDelegate {
         }.joined()
     }
 
-    private func resolveImageSource(_ source: String, vaultURL: URL?, noteRelativePath: String) -> String? {
-        if let url = URL(string: source), let scheme = url.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" || scheme == "data" {
-            return source
+    private static let allowedLocalImageMimeTypes: [String: String] = [
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "gif": "image/gif",
+        "webp": "image/webp",
+        "svg": "image/svg+xml",
+        "bmp": "image/bmp",
+        "heic": "image/heic",
+        "tiff": "image/tiff"
+    ]
+
+    private func resolveImageSource(_ source: String, vaultURL: URL?, noteRelativePath: String, offlineOnly: Bool) -> String? {
+        if let url = URL(string: source), let scheme = url.scheme?.lowercased() {
+            if scheme == "data" {
+                return source.lowercased().hasPrefix("data:image/") ? source : nil
+            }
+            if scheme == "http" || scheme == "https" {
+                return offlineOnly ? nil : source
+            }
+            return nil
         }
         guard let vaultURL else { return nil }
-        let root = vaultURL.standardizedFileURL
+        let root = vaultURL.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
         let clean = source.removingPercentEncoding ?? source
         var candidates: [URL] = []
         if !noteRelativePath.isEmpty {
             let noteDir = vaultURL.appendingPathComponent(noteRelativePath).deletingLastPathComponent()
-            candidates.append(noteDir.appendingPathComponent(clean).standardizedFileURL)
+            candidates.append(noteDir.appendingPathComponent(clean).resolvingSymlinksInPath().standardizedFileURL)
         }
-        candidates.append(vaultURL.appendingPathComponent(clean).standardizedFileURL)
+        candidates.append(vaultURL.appendingPathComponent(clean).resolvingSymlinksInPath().standardizedFileURL)
         candidates.append(
-            vaultURL.appendingPathComponent(clean.replacingOccurrences(of: "^(\\.\\./)+", with: "", options: .regularExpression)).standardizedFileURL
+            vaultURL.appendingPathComponent(clean.replacingOccurrences(of: "^(\\.\\./)+", with: "", options: .regularExpression))
+                .resolvingSymlinksInPath().standardizedFileURL
         )
         for candidate in candidates {
-            guard candidate.path.hasPrefix(root.path + "/"),
+            var isDir: ObjCBool = false
+            guard candidate.path.hasPrefix(rootPrefix),
+                  FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir),
+                  !isDir.boolValue,
+                  let mime = Self.allowedLocalImageMimeTypes[candidate.pathExtension.lowercased()],
                   let data = try? Data(contentsOf: candidate) else { continue }
-            let mime: String
-            switch candidate.pathExtension.lowercased() {
-            case "png": mime = "image/png"
-            case "jpg", "jpeg": mime = "image/jpeg"
-            case "gif": mime = "image/gif"
-            case "webp": mime = "image/webp"
-            case "svg": mime = "image/svg+xml"
-            default: mime = "application/octet-stream"
-            }
             return "data:\(mime);base64,\(data.base64EncodedString())"
         }
         return nil

@@ -200,6 +200,29 @@ final class PluginStorage {
         }
     }
 
+    func clearWorkspaceTrustForPlugin(pluginId: String) {
+        if ephemeral {
+            for ws in Array(memoryEnabled.keys) {
+                memoryEnabled[ws]?.removeAll { $0 == pluginId }
+            }
+            for ws in Array(memoryPermissions.keys) {
+                memoryPermissions[ws]?.removeValue(forKey: pluginId)
+            }
+            return
+        }
+        let wsRoot = rootURL.appendingPathComponent("workspaces", isDirectory: true)
+        guard let dirs = try? FileManager.default.contentsOfDirectory(at: wsRoot, includingPropertiesForKeys: nil) else { return }
+        for dir in dirs {
+            let wsId = dir.lastPathComponent
+            var enabled = loadEnabledPlugins(workspaceID: wsId)
+            if enabled.contains(pluginId) {
+                enabled.removeAll { $0 == pluginId }
+                saveEnabledPlugins(workspaceID: wsId, ids: enabled)
+            }
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("permissions").appendingPathComponent("\(Self.safeKey(pluginId)).json"))
+        }
+    }
+
     // MARK: - Per-Workspace Isolated Key-Value Data
 
     func loadPluginDataMap(workspaceID: String, pluginId: String) -> [String: String] {

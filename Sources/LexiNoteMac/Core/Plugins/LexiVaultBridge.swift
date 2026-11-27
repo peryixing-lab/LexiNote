@@ -290,8 +290,8 @@ final class LexiEditorBridge {
 
     func snapshotDictionary(model: AppModel) -> [String: Any]? {
         guard let note = model.currentNote else { return nil }
-        let content = EditorController.active?.textView?.string ?? note.content
-        let sel = EditorController.active?.selectedRange() ?? NSRange(location: 0, length: 0)
+        let content = EditorController.active?.currentDocumentText(fallback: note.content) ?? note.content
+        let sel = EditorController.active?.globalSelectedRange() ?? NSRange(location: 0, length: 0)
         let cursor = lineAndColumn(in: content, utf16Offset: sel.location)
         return [
             "noteId": note.id,
@@ -316,6 +316,23 @@ final class LexiEditorBridge {
         }
         if let expectedRevision, expectedRevision > 0, expectedRevision != revisionCounter {
             throw PluginHostError(PluginErrorCode.editorConflict, "编辑器内容已变化，请刷新后再试")
+        }
+        if let controller = EditorController.active, let replaceGlobal = controller.replaceGlobalRangeHandler {
+            let current = controller.currentDocumentText(fallback: note.content) as NSString
+            let range: NSRange
+            if let from, let to, from >= 0, to >= from, to <= current.length {
+                range = NSRange(location: from, length: to - from)
+            } else {
+                let currentSel = controller.globalSelectedRange()
+                let safeLoc = max(0, min(currentSel.location, current.length))
+                let safeLen = max(0, min(currentSel.length, current.length - safeLoc))
+                range = NSRange(location: safeLoc, length: safeLen)
+            }
+            if let updated = replaceGlobal(range, text) {
+                model.updateNoteContent(note.id, content: updated)
+                bumpRevision()
+                return ["revision": revisionCounter, "version": revisionCounter, "content": updated]
+            }
         }
         if let controller = EditorController.active, let tv = controller.textView {
             let current = tv.string as NSString
@@ -350,6 +367,12 @@ final class LexiEditorBridge {
         }
         if let expectedRevision, expectedRevision > 0, expectedRevision != revisionCounter {
             throw PluginHostError(PluginErrorCode.editorConflict, "编辑器内容已变化，请刷新后再试")
+        }
+        if let controller = EditorController.active, let replaceAll = controller.replaceAllHandler, replaceAll(content) {
+            model.updateNoteContent(note.id, content: content)
+            _ = model.saveNoteNow(note.id)
+            bumpRevision()
+            return ["revision": revisionCounter, "version": revisionCounter, "content": content]
         }
         if let controller = EditorController.active, let tv = controller.textView {
             let full = NSRange(location: 0, length: (tv.string as NSString).length)

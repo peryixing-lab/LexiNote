@@ -318,6 +318,9 @@ final class PluginAiService {
                 guard Self.isValidCredentialRef(trimmedRef) else {
                     throw PluginHostError(PluginErrorCode.invalidArgument, "credentialRef 需为合法的环境变量名（^[A-Za-z_][A-Za-z0-9_]*$）")
                 }
+                guard Self.isAllowedEnvCredentialRef(trimmedRef) else {
+                    throw PluginHostError(PluginErrorCode.invalidArgument, "不允许引用非 AI 密钥白名单内的环境变量：\(trimmedRef)")
+                }
                 profile.credentialRef = trimmedRef
             } else {
                 profile.credentialRef = nil
@@ -1046,6 +1049,22 @@ final class PluginAiService {
         return prefix + String(repeating: "\u{2022}", count: hidden) + suffix
     }
 
+    static let allowedEnvCredentialRefs: Set<String> = [
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY", "SILICONFLOW_API_KEY", "ZHIPU_API_KEY",
+        "MOONSHOT_API_KEY", "MINIMAX_API_KEY", "DASHSCOPE_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY",
+        "MISTRAL_API_KEY", "XAI_API_KEY", "TOGETHER_API_KEY",
+        "FIREWORKS_API_KEY", "PERPLEXITY_API_KEY", "COHERE_API_KEY",
+        "OLLAMA_API_KEY", "ARK_API_KEY", "AZURE_OPENAI_API_KEY"
+    ]
+
+    static func isAllowedEnvCredentialRef(_ ref: String) -> Bool {
+        let key = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return false }
+        return allowedEnvCredentialRefs.contains(key) || key.hasPrefix("LEXINOTE_AI_")
+    }
+
     static func isValidCredentialRef(_ ref: String) -> Bool {
         guard !ref.isEmpty else { return false }
         let range = NSRange(location: 0, length: ref.utf16.count)
@@ -1079,7 +1098,7 @@ final class PluginAiService {
     }
 
     private func envCredential(for ref: String) -> String {
-        guard !ref.isEmpty else { return "" }
+        guard Self.isAllowedEnvCredentialRef(ref) else { return "" }
         let raw = envOverrides[ref] ?? ProcessInfo.processInfo.environment[ref] ?? ""
         return raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -1238,29 +1257,48 @@ final class PluginAiService {
               trimmed.count <= 8192,
               let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(),
+              let rawHost = url.host?.lowercased(),
               url.user == nil,
               url.password == nil,
               url.query == nil,
               url.fragment == nil else {
             throw PluginHostError(PluginErrorCode.invalidArgument, "请输入合法的模型服务地址")
         }
-        guard scheme == "https" || (scheme == "http" && isPrivateHost(host)) else {
+        let host = (rawHost.hasPrefix("[") && rawHost.hasSuffix("]"))
+            ? String(rawHost.dropFirst().dropLast())
+            : rawHost
+        guard !isBlockedMetadataOrLinkLocalHost(host) else {
+            throw PluginHostError(PluginErrorCode.invalidArgument, "不允许访问受限内网或云元数据服务地址")
+        }
+        guard scheme == "https" || (scheme == "http" && isLoopbackHost(host)) else {
             throw PluginHostError(PluginErrorCode.invalidArgument, "远程服务必须使用 HTTPS（本地调试可使用 http://127.0.0.1）")
         }
         return trimmed
     }
 
-    private func isPrivateHost(_ host: String) -> Bool {
-        if host == "localhost" || host == "::1" || host == "0.0.0.0" || host.hasSuffix(".local") {
+    private func isBlockedMetadataOrLinkLocalHost(_ host: String) -> Bool {
+        if host == "0.0.0.0" || host == "::" || host == "::0" ||
+           host == "metadata.google.internal" || host == "metadata.goog" {
+            return true
+        }
+        if host.hasPrefix("169.254.") || host.hasPrefix("0.") ||
+           host.hasPrefix("::ffff:169.254.") || host.hasPrefix("::ffff:0.") {
+            return true
+        }
+        if host.contains(":"),
+           host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
+            return true
+        }
+        return false
+    }
+
+    private func isLoopbackHost(_ host: String) -> Bool {
+        if host == "localhost" || host == "::1" || host == "127.0.0.1" {
             return true
         }
         let parts = host.split(separator: ".").compactMap { Int($0) }
         guard parts.count == 4, parts.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { return false }
-        if parts[0] == 127 || parts[0] == 10 { return true }
-        if parts[0] == 192 && parts[1] == 168 { return true }
-        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
-        return false
+        return parts[0] == 127
     }
 
     private func needsApiKey(baseUrl: String) -> Bool {

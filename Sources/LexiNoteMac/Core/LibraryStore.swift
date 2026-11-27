@@ -307,8 +307,17 @@ final class LibraryStore: ObservableObject {
         return candidate
     }
 
+    private func relativePath(of fileURL: URL, inside rootURL: URL) -> String? {
+        let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedFile = fileURL.resolvingSymlinksInPath().standardizedFileURL
+        let prefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+        guard resolvedFile.path.hasPrefix(prefix) else { return nil }
+        let rel = String(resolvedFile.path.dropFirst(prefix.count))
+        return rel.isEmpty ? nil : rel
+    }
+
     private func scanNotes(in vault: Vault, warnings: inout [String]) -> [Note] {
-        let folder = vaultFolder(vault)
+        let folder = vaultFolder(vault).resolvingSymlinksInPath().standardizedFileURL
         guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
         guard let enumerator = FileManager.default.enumerator(at: folder,
                                                               includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
@@ -328,7 +337,7 @@ final class LibraryStore: ObservableObject {
                 warnings.append("无法读取笔记「\(url.lastPathComponent)」：\(error.localizedDescription)")
                 continue
             }
-            let relative = url.path.replacingOccurrences(of: folder.path + "/", with: "")
+            guard let relative = relativePath(of: url, inside: folder) else { continue }
             if let note = NoteCodec.decode(text: text, relativePath: relative, vaultID: vault.id,
                                            fallbackNotebook: url.deletingLastPathComponent().lastPathComponent,
                                            fileDate: (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()) {
@@ -1033,10 +1042,37 @@ final class LibraryStore: ObservableObject {
         return recovered
     }
 
+    static func isSafeDocumentID(_ id: String) -> Bool {
+        !id.isEmpty && id.count <= 120 &&
+            id.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil
+    }
+
+    private func safeDocumentURL(in subdir: String, id: String, ext: String, vault: Vault) -> URL? {
+        guard Self.isSafeDocumentID(id) else { return nil }
+        let folder = vaultFolder(vault)
+            .appendingPathComponent(subdir, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let folderPrefix = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
+        let url = folder
+            .appendingPathComponent("\(id).\(ext)")
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        guard url.path.hasPrefix(folderPrefix) else { return nil }
+        return url
+    }
+
+    func mapFileURL(id: String, in vault: Vault) -> URL? {
+        safeDocumentURL(in: "思维导图", id: id, ext: "mindmap.json", vault: vault)
+    }
+
+    func canvasFileURL(id: String, in vault: Vault) -> URL? {
+        safeDocumentURL(in: "白板", id: id, ext: "canvas.json", vault: vault)
+    }
+
     func saveMap(_ map: MindMap) {
-        guard !isSnapshot, let vault = vault(map.vaultID) else { return }
-        let folder = vaultFolder(vault).appendingPathComponent("思维导图", isDirectory: true)
-        let url = folder.appendingPathComponent("\(map.id).mindmap.json")
+        guard !isSnapshot, let vault = vault(map.vaultID),
+              let url = safeDocumentURL(in: "思维导图", id: map.id, ext: "mindmap.json", vault: vault) else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
@@ -1048,9 +1084,8 @@ final class LibraryStore: ObservableObject {
     }
 
     func saveCanvas(_ board: CanvasBoard) {
-        guard !isSnapshot, let vault = vault(board.vaultID) else { return }
-        let folder = vaultFolder(vault).appendingPathComponent("白板", isDirectory: true)
-        let url = folder.appendingPathComponent("\(board.id).canvas.json")
+        guard !isSnapshot, let vault = vault(board.vaultID),
+              let url = safeDocumentURL(in: "白板", id: board.id, ext: "canvas.json", vault: vault) else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
@@ -1105,9 +1140,12 @@ final class LibraryStore: ObservableObject {
 
     func sanitizeFolder(_ value: String) -> String {
         let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|")
-        let cleaned = value.components(separatedBy: invalid).joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "笔记" : cleaned
+        var cleaned = value.components(separatedBy: invalid).joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n/\\"))
+        if cleaned == "." || cleaned == ".." || cleaned.isEmpty {
+            cleaned = "笔记"
+        }
+        return cleaned
     }
 
     func sanitizeFileName(_ value: String) -> String {

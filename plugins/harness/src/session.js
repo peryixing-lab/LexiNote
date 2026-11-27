@@ -20,7 +20,7 @@ const MAX_CONVERSATIONS = 20;
 const MODEL_MESSAGE_LIMIT = 40;
 const STORED_MESSAGE_LIMIT = 24;
 const STORED_CONTENT_LIMIT = 4000;
-const books = new Map();
+const books = new WeakMap();
 
 function createMessage(role, content, extra) {
   const message = {
@@ -102,7 +102,50 @@ function historyForModel(session) {
   if (system) {
     output.push({ role: 'system', content: clip(system.content, 12000) });
   }
+  let pendingCalls = [];
+  let pendingIds = new Set();
+  const flushPendingCalls = () => {
+    if (pendingIds.size === 0) {
+      pendingCalls = [];
+      return;
+    }
+    for (const call of pendingCalls) {
+      if (pendingIds.has(call.id)) {
+        output.push({
+          role: 'tool',
+          content: '工具调用已中断',
+          toolCallId: call.id,
+          toolName: call.name,
+          isError: true
+        });
+      }
+    }
+    pendingCalls = [];
+    pendingIds = new Set();
+  };
+
   for (const message of selected) {
+    if (message.role === 'tool') {
+      const toolCallId = text(message.toolCallId);
+      if (!pendingIds.has(toolCallId)) {
+        continue;
+      }
+      pendingIds.delete(toolCallId);
+      output.push({
+        role: 'tool',
+        content: clip(message.content, 8000),
+        toolCallId,
+        toolName: text(message.toolName),
+        isError: message.isError === true
+      });
+      if (pendingIds.size === 0) {
+        pendingCalls = [];
+      }
+      continue;
+    }
+
+    flushPendingCalls();
+
     const record = {
       role: message.role,
       content: clip(message.content, 8000)
@@ -113,15 +156,36 @@ function historyForModel(session) {
         name: call.name,
         arguments: call.arguments
       }));
-    }
-    if (message.role === 'tool') {
-      record.toolCallId = message.toolCallId || '';
-      record.toolName = message.toolName || '';
-      record.isError = message.isError === true;
+      pendingCalls = record.toolCalls;
+      pendingIds = new Set(record.toolCalls.map((call) => call.id));
     }
     output.push(record);
   }
+  flushPendingCalls();
   return output;
+}
+
+function dropOrphanToolResults(messages) {
+  const validCallIds = new Set();
+  const result = [];
+  for (const message of messages) {
+    if (!message || typeof message.role !== 'string') { continue; }
+    if (message.role === 'tool') {
+      if (!validCallIds.has(text(message.toolCallId))) {
+        continue;
+      }
+      result.push(message);
+      continue;
+    }
+    validCallIds.clear();
+    if (message.role === 'assistant' && Array.isArray(message.toolCalls)) {
+      for (const call of message.toolCalls) {
+        if (call && call.id) { validCallIds.add(text(call.id)); }
+      }
+    }
+    result.push(message);
+  }
+  return result;
 }
 
 function storedSession(session, budget = ACTIVE_CHAR_BUDGET, includeSystem = true) {
@@ -255,7 +319,8 @@ function storedSession(session, budget = ACTIVE_CHAR_BUDGET, includeSystem = tru
     payload.draft = payload.draft.slice(0, 4000);
     trimmed = true;
   }
-  payload.historyTrimmed = trimmed;
+  payload.messages = dropOrphanToolResults(payload.messages);
+  payload.historyTrimmed = trimmed || payload.messages.length < kept.length;
   return payload;
 }
 

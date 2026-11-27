@@ -557,7 +557,8 @@ function appliedOutcome(proposal, hooks) {
 
 async function executeMutation(ctx, hooks, spec) {
   const store = await resolveChangesStore(ctx, hooks);
-  if (hooks && hooks.stageOnly === true) {
+  const shouldStageDelete = spec.kind === 'delete_note' && hooks && hooks.changesStore && hooks.stageOnly !== false;
+  if ((hooks && hooks.stageOnly === true) || shouldStageDelete) {
     const staged = await stageProposal(ctx, store, spec);
     return stagedOutcome(staged, hooks);
   }
@@ -781,7 +782,7 @@ async function updateNote(ctx, args, hooks) {
     }
     next = args.replaceAll === true
       ? current.split(args.find).join(args.replace)
-      : current.replace(args.find, args.replace);
+      : current.replace(args.find, () => args.replace);
   } else {
     return failure('update_note', '需要 content，或同时提供 find 与 replace');
   }
@@ -1132,6 +1133,15 @@ async function deleteMindMap(ctx, args) {
   if (!doc || !doc.id) {
     return failure('delete_mindmap', `找不到要删除的思维导图：${args.id || args.title || ''}`);
   }
+  if (ctx.ui && typeof ctx.ui.confirm === 'function') {
+    const accepted = await ctx.ui.confirm({
+      title: '确认删除思维导图',
+      body: `确定要删除思维导图「${doc.title || doc.id}」吗？此操作不可撤销。`
+    });
+    if (!accepted) {
+      return result('已取消删除思维导图', doc.title || doc.id, `用户已取消删除思维导图「${doc.title || doc.id}」。`, false);
+    }
+  }
   await ctx.mindmap.delete(doc.id);
   return result('删除思维导图', doc.title || doc.id, `已删除思维导图「${doc.title || doc.id}」（id: ${doc.id}）。`, false);
 }
@@ -1285,6 +1295,15 @@ async function deleteCanvas(ctx, args) {
   const board = await resolveCanvasBoard(ctx, args);
   if (!board || !board.id) {
     return failure('delete_canvas', `找不到要删除的自由白板：${args.id || args.title || ''}`);
+  }
+  if (ctx.ui && typeof ctx.ui.confirm === 'function') {
+    const accepted = await ctx.ui.confirm({
+      title: '确认删除自由白板',
+      body: `确定要删除自由白板「${board.title || board.id}」吗？此操作不可撤销。`
+    });
+    if (!accepted) {
+      return result('已取消删除自由白板', board.title || board.id, `用户已取消删除自由白板「${board.title || board.id}」。`, false);
+    }
   }
   await ctx.canvas.delete(board.id);
   return result('删除自由白板', board.title || board.id, `已删除自由白板「${board.title || board.id}」（id: ${board.id}）。`, false);

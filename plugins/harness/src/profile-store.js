@@ -464,6 +464,9 @@ function createHostProfileContext(ctx) {
       const creating = action === 'create' || !requestedId || !findProfile(current, requestedId);
       const profileId = requestedId || newProfileId();
       const existing = findProfile(current, profileId);
+      if (!existing && current.profiles.length >= MAX_PROFILES) {
+        fail('E_QUOTA_EXCEEDED', `最多保存 ${MAX_PROFILES} 个服务商`);
+      }
       const previousBaseUrl = existing ? existing.baseUrl : '';
       const profile = existing ? copy(existing) : {
         profileId, name: '', provider: 'openai-compatible', baseUrl: '', model: '',
@@ -792,20 +795,25 @@ function createProfileContext(ctx) {
   let mode = '';
   let host = null;
   let legacy = null;
+  let choosing = null;
 
   async function choose() {
     if (mode) { return mode; }
-    let status = null;
-    try { status = await ctx.ai.status(); } catch (error) { status = null; }
-    if (status && typeof status.profileId === 'string') {
-      host = createHostProfileContext(ctx);
-      mode = 'host';
-    } else {
-      legacy = createLegacyProfileContext(ctx);
-      mode = 'legacy';
-      try { ctx.log('warn', '当前知萤宿主不支持按服务商隔离的密钥存储；API Key 将留在插件本地数据中。'); } catch (error) { /* logging is optional */ }
+    if (!choosing) {
+      choosing = (async () => {
+        const status = await ctx.ai.status();
+        if (status && typeof status.profileId === 'string') {
+          host = createHostProfileContext(ctx);
+          mode = 'host';
+        } else {
+          legacy = createLegacyProfileContext(ctx);
+          mode = 'legacy';
+          try { ctx.log('warn', '当前知萤宿主不支持按服务商隔离的密钥存储；API Key 将留在插件本地数据中。'); } catch (error) { /* logging is optional */ }
+        }
+        return mode;
+      })().finally(() => { choosing = null; });
     }
-    return mode;
+    return choosing;
   }
 
   const ai = {

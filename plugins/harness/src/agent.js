@@ -60,11 +60,23 @@ function injectTurnContext(modelMessages, formattedContext) {
   if (!formattedContext || !Array.isArray(modelMessages) || modelMessages.length === 0) {
     return modelMessages;
   }
+  const separator = '\n\n---\n用户请求：\n';
+  const notice = '\n…（上下文已截断）';
+  const maxChars = 32000;
   for (let i = modelMessages.length - 1; i >= 0; i -= 1) {
     if (modelMessages[i] && modelMessages[i].role === 'user') {
       const original = text(modelMessages[i].content);
-      const combined = `${formattedContext}\n\n---\n用户请求：\n${original}`;
-      modelMessages[i].content = combined.length > 32000 ? combined.slice(0, 32000) : combined;
+      const rawContext = text(formattedContext);
+      const maxContextBudget = maxChars - separator.length - original.length;
+      if (maxContextBudget <= 0) {
+        modelMessages[i].content = original.length > maxChars ? original.slice(0, maxChars) : original;
+      } else if (rawContext.length > maxContextBudget) {
+        const keep = Math.max(0, maxContextBudget - notice.length);
+        const trimmedContext = keep > 0 ? `${rawContext.slice(0, keep)}${notice}` : rawContext.slice(0, maxContextBudget);
+        modelMessages[i].content = `${trimmedContext}${separator}${original}`;
+      } else {
+        modelMessages[i].content = `${rawContext}${separator}${original}`;
+      }
       break;
     }
   }
@@ -177,7 +189,34 @@ async function runTurn(ctx, session, input, hooks) {
       if (calls.length === 0) {
         break;
       }
-      for (const call of calls) {
+      const pushCancelledToolCalls = (startIndex) => {
+        for (let j = startIndex; j < calls.length; j += 1) {
+          const pending = calls[j];
+          const cancelOutcome = {
+            title: pending.name,
+            subtitle: '已停止',
+            text: '已由用户停止执行，未运行该工具。',
+            isError: true
+          };
+          const cancelMessage = createMessage('tool', cancelOutcome.text, {
+            toolCallId: pending.id,
+            toolName: pending.name,
+            isError: true,
+            title: cancelOutcome.title,
+            subtitle: cancelOutcome.subtitle
+          });
+          session.messages.push(cancelMessage);
+          emit(hooks, { kind: 'tool-end', call: pending, outcome: cancelOutcome, message: cancelMessage });
+        }
+      };
+
+      for (let i = 0; i < calls.length; i += 1) {
+        if (session.aborted) {
+          pushCancelledToolCalls(i);
+          await saveSession(ctx, session);
+          break;
+        }
+        const call = calls[i];
         emit(hooks, { kind: 'tool-start', call });
         let args = {};
         try {
@@ -198,6 +237,11 @@ async function runTurn(ctx, session, input, hooks) {
         });
         session.messages.push(toolMessage);
         emit(hooks, { kind: 'tool-end', call, outcome, message: toolMessage });
+        if (session.aborted && i + 1 < calls.length) {
+          pushCancelledToolCalls(i + 1);
+          await saveSession(ctx, session);
+          break;
+        }
         await saveSession(ctx, session);
         if (session.aborted) {
           break;
@@ -234,4 +278,4 @@ function stopTurn(session) {
   return true;
 }
 
-module.exports = { runTurn, stopTurn, MAX_STEPS, normalizeCalls, errorText };
+module.exports = { runTurn, stopTurn, MAX_STEPS, normalizeCalls, injectTurnContext, errorText };

@@ -100,7 +100,7 @@ open build/xcode-derived/Build/Products/Release/LexiNote.app
 ./scripts/package-dmg.sh
 ```
 
-产物为 `build/LexiNote-2.0.1-arm64.dmg`。当前仅支持 Apple Silicon；ad-hoc 签名，未做 Apple 公证。
+产物为 `build/LexiNote-2.0.2-arm64.dmg`。当前仅支持 Apple Silicon；ad-hoc 签名，未做 Apple 公证。
 
 ## 快捷键
 

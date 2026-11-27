@@ -22,8 +22,9 @@ const {
   describeProposal
 } = require('../src/changes');
 const { executeTool } = require('../src/tools');
-const { runTurn } = require('../src/agent');
+const { runTurn, injectTurnContext } = require('../src/agent');
 const { createSession, loadSession } = require('../src/session');
+const { createViewController } = require('../src/view');
 const { normalizePath } = require('../src/util');
 
 function makeEnv(initialFiles = {}, initialEditor = null, initialCaps = null) {
@@ -698,6 +699,95 @@ async function testFullSoftwareCapabilitiesTools() {
   assert.ok(env.calls.some((c) => c.method === 'commands.executeHost' && c.id === 'daily'));
 }
 
+async function testBatch3HarnessFixes() {
+  // 1. update_note preserves literal LaTeX $$ and $& in replacement string
+  const env = makeEnv({
+    'math/formula.md': '# 公式笔记\n\n占位符\n',
+    'notes/100%完成.md': '# 进度 100%\n\n内容',
+    'notes/discard.md': '# 待删除\n\n确认后才删'
+  });
+  const session = createSession();
+  const rMath = await executeTool(env.ctx, session, 'update_note', {
+    path: 'math/formula.md',
+    find: '占位符',
+    replace: '$$E = mc^2$$ & $&'
+  });
+  assert.equal(rMath.isError, false);
+  assert.equal(env.getFile('math/formula.md').content, '# 公式笔记\n\n$$E = mc^2$$ & $&\n');
+
+  // 2. injectTurnContext truncates oversized context instead of slicing the user's prompt
+  const oversizedContext = '上下文内容'.repeat(9000);
+  const userPrompt = '这是必须完整保留的用户最终请求';
+  const msgs = injectTurnContext([{ role: 'user', content: userPrompt }], oversizedContext);
+  assert.ok(msgs[0].content.length <= 32000, 'combined injected message must stay <= 32000 chars');
+  assert.ok(msgs[0].content.endsWith(userPrompt), 'user prompt must never be truncated by context');
+
+  // 3. delete_note during runTurn stages a pending confirmation card instead of deleting immediately
+  const store = await loadChanges(env.ctx);
+  env.replies.push({
+    text: '',
+    reasoning: '',
+    toolCalls: [{ id: 'del_1', name: 'delete_note', arguments: JSON.stringify({ path: 'notes/discard.md', reason: '不再需要' }) }]
+  });
+  env.replies.push({
+    text: '已生成删除建议卡片，请确认。',
+    reasoning: '',
+    toolCalls: []
+  });
+  await runTurn(env.ctx, session, '删除 discard.md', { changesStore: store });
+  assert.ok(env.getFile('notes/discard.md'), 'delete_note must stage pending confirmation instead of deleting directly');
+  const pendingDelete = store.proposals.find((p) => p.kind === 'delete_note');
+  assert.equal(pendingDelete.status, 'pending');
+  await confirmProposal(env.ctx, store, pendingDelete.id);
+  assert.equal(env.getFile('notes/discard.md'), null, 'confirming delete_note deletes the note');
+  await undoProposal(env.ctx, store, pendingDelete.id);
+  assert.ok(env.getFile('notes/discard.md'), 'undoing confirmed delete_note restores the note');
+
+  // 4. delete_mindmap / delete_canvas honor ctx.ui.confirm cancellation
+  let confirmAnswer = false;
+  let confirmCount = 0;
+  env.ctx.ui = {
+    async confirm() {
+      confirmCount += 1;
+      return confirmAnswer;
+    },
+    async notice() {}
+  };
+  await executeTool(env.ctx, session, 'create_mindmap', { title: '需确认导图' });
+  await executeTool(env.ctx, session, 'create_canvas', { title: '需确认白板' });
+  const cancelMap = await executeTool(env.ctx, session, 'delete_mindmap', { title: '需确认导图' });
+  const cancelCanvas = await executeTool(env.ctx, session, 'delete_canvas', { title: '需确认白板' });
+  assert.equal(cancelMap.isError, false);
+  assert.equal(cancelCanvas.isError, false);
+  assert.equal(confirmCount, 2);
+  assert.equal((await env.ctx.mindmap.list()).length, 1, 'declining confirm keeps mindmap intact');
+  assert.equal((await env.ctx.canvas.list()).length, 1, 'declining confirm keeps canvas intact');
+  confirmAnswer = true;
+  await executeTool(env.ctx, session, 'delete_mindmap', { title: '需确认导图' });
+  await executeTool(env.ctx, session, 'delete_canvas', { title: '需确认白板' });
+  assert.equal((await env.ctx.mindmap.list()).length, 0);
+  assert.equal((await env.ctx.canvas.list()).length, 0);
+
+  // 5. view.js: openCitedNote handles literal '%' cleanly & scheduleContextRefresh skips listMarkdown when enableScopeBar !== true
+  let listCalls = 0;
+  const origList = env.ctx.vault.listMarkdown;
+  env.ctx.vault.listMarkdown = async () => {
+    listCalls += 1;
+    return origList();
+  };
+  const viewCtrl = createViewController(env.ctx, { session, changesStore: store }, { enableScopeBar: false });
+  viewCtrl.scheduleContextRefresh();
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(listCalls, 0, 'background scheduleContextRefresh must not poll vault.listMarkdown when enableScopeBar is disabled');
+
+  await viewCtrl.openCitedNote('notes/100%完成.md#L1');
+  assert.ok(
+    env.calls.some((c) => c.method === 'workspace.openFile' && c.path === 'notes/100%完成.md'),
+    'openCitedNote with literal % opens the target note without throwing URIError'
+  );
+  await viewCtrl.dispose();
+}
+
 (async () => {
   await testDiffModule();
   await testCitationsModule();
@@ -705,5 +795,6 @@ async function testFullSoftwareCapabilitiesTools() {
   await testAllSevenProposalsLifecycleAndConflicts();
   await testAgentTurnWithContextAndCitations();
   await testFullSoftwareCapabilitiesTools();
-  console.log('PASS diff-changes: diff hunks, citations, context scopes, direct & staged tools, mindmap/canvas/settings/commands and capability boundaries');
+  await testBatch3HarnessFixes();
+  console.log('PASS diff-changes: diff hunks, citations, context scopes, direct & staged tools, mindmap/canvas/settings/commands, Batch 3 fixes and capability boundaries');
 })();

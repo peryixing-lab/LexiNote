@@ -1,7 +1,8 @@
 'use strict';
 const assert = require('node:assert/strict');
 const { STORAGE_KEY, STORAGE_CHAR_BUDGET, createSession, createMessage, loadSession, saveSession,
-  listConversations, selectConversation, deleteConversation, historyNotice, ensureSystem } = require('../src/session');
+  listConversations, selectConversation, deleteConversation, historyNotice, ensureSystem, historyForModel } = require('../src/session');
+const { runTurn, stopTurn } = require('../src/agent');
 const { createLocalContext, compactLookups } = require('../src/local-store');
 const copy = value => JSON.parse(JSON.stringify(value));
 const data = new Map();
@@ -93,5 +94,72 @@ const conversation = label => {
   await assert.rejects(loadSession(makeContext()), /格式损坏/);
   assert.equal(data.get(STORAGE_KEY).title, '不要覆盖');
   assert.notEqual(createSession().id, createSession().id);
-  console.log('PASS history: legacy migration, draft restore, restart, atomic failures, deletion, retention, tool pairing, quotas and serialized writes');
+
+  // H-A3: Truncating assistant toolCalls (> 8) in storedSession must also drop orphan tool results.
+  data.clear();
+  const manyToolsCtx = makeContext();
+  const manySess = conversation('多工具调用');
+  const tenCalls = [];
+  for (let i = 1; i <= 10; i += 1) {
+    tenCalls.push({ id: `c_${i}`, name: 'list_notes', arguments: '{}' });
+  }
+  manySess.messages.push(createMessage('assistant', '', { toolCalls: tenCalls }));
+  for (let i = 1; i <= 10; i += 1) {
+    manySess.messages.push(createMessage('tool', `res_${i}`, { toolCallId: `c_${i}`, toolName: 'list_notes' }));
+  }
+  await saveSession(manyToolsCtx, manySess, { strict: true });
+  const storedMany = data.get(STORAGE_KEY);
+  const storedAsst = storedMany.messages.find((m) => Array.isArray(m.toolCalls));
+  const storedTools = storedMany.messages.filter((m) => m.role === 'tool');
+  assert.equal(storedAsst.toolCalls.length, 8);
+  assert.equal(storedTools.length, 8);
+  for (const tm of storedTools) {
+    assert.ok(storedAsst.toolCalls.some((c) => c.id === tm.toolCallId), 'no orphan tool result after slice(0, 8)');
+  }
+
+  // H-A3: Dangling toolCalls recovered into historyForModel get synthetic interrupted tool responses.
+  const brokenSess = conversation('中断恢复');
+  brokenSess.messages.push(createMessage('assistant', '', { toolCalls: [{ id: 'lost_1', name: 'read_note', arguments: '{}' }] }));
+  const repaired = historyForModel(brokenSess);
+  const repairedTool = repaired.find((m) => m.role === 'tool' && m.toolCallId === 'lost_1');
+  assert.ok(repairedTool && repairedTool.isError === true, 'dangling toolCall repaired for next LLM turn');
+
+  // H-A3: Aborting runTurn mid-multi-tool batch emits synthetic cancelled tool messages for remaining calls.
+  const abortSession = createSession();
+  let chatCalls = 0;
+  const abortCtx = createLocalContext({
+    log() {},
+    capabilities: { has: () => true },
+    storage: { async get() { return null; }, async set() {}, async remove() {} },
+    vault: {
+      async listMarkdown() {
+        stopTurn(abortSession);
+        return [];
+      },
+      async get() { return null; }
+    },
+    workspace: { async activeFile() { return null; } },
+    editor: { async active() { return null; } },
+    ai: {
+      async chat() {
+        chatCalls += 1;
+        return {
+          text: '',
+          reasoning: '',
+          toolCalls: [
+            { id: 't1', name: 'list_notes', arguments: '{}' },
+            { id: 't2', name: 'list_notes', arguments: '{}' }
+          ]
+        };
+      }
+    }
+  });
+  await runTurn(abortCtx, abortSession, '测试中途停止');
+  assert.equal(chatCalls, 1);
+  const toolMsgs = abortSession.messages.filter((m) => m.role === 'tool');
+  assert.deepEqual(toolMsgs.map((m) => m.toolCallId), ['t1', 't2'], 'remaining unexecuted tool calls get cancelled tool results');
+  assert.equal(toolMsgs[1].isError, true);
+  assert.equal(historyForModel(abortSession).filter((m) => m.role === 'tool').length, 2);
+
+  console.log('PASS history: legacy migration, draft restore, restart, atomic failures, deletion, retention, tool pairing, abort completion, quotas and serialized writes');
 })().catch(error => { console.error(error); process.exitCode = 1; });

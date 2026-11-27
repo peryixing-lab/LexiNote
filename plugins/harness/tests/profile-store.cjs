@@ -83,5 +83,81 @@ const lastKey = () => box.state.httpRequests.at(-1).options.header.Authorization
   await Promise.all([1, 2, 3].map(index => ai.configure({ action: 'create', baseUrl: 'https://proxy.example/v1',
     model: `model-${index}`, apiKey: `secret-${index}` })));
   assert.equal((await ai.profiles()).profiles.length, 3, 'concurrent profile saves do not lose accounts');
-  console.log('PASS plugin-owned profiles: original host compatibility, migration, credential routing, atomic failures, reload, deletion and concurrent saves');
+
+  // H-A2: transient ai.status() failure must NOT permanently lock into legacy mode; retry enters host mode.
+  let failProbe = true;
+  let probeCalls = 0;
+  const transientData = new Map();
+  const transientCtx = createProfileContext({
+    log() {},
+    storage: {
+      async get(key) { return transientData.has(key) ? clone(transientData.get(key)) : null; },
+      async set(key, value) { transientData.set(key, clone(value)); },
+      async remove(key) { transientData.delete(key); }
+    },
+    ai: {
+      async status() {
+        probeCalls += 1;
+        await new Promise((r) => setTimeout(r, 5));
+        if (failProbe) {
+          const err = new Error('E_TIMEOUT: transient status timeout');
+          err.code = 'E_TIMEOUT';
+          throw err;
+        }
+        return JSON.parse(await native.status());
+      },
+      async configure(patch) { return JSON.parse(await native.configure(JSON.stringify(patch || {}))); },
+      async models() { return JSON.parse(await native.models('{}')); },
+      async balance() { return JSON.parse(await native.balance('{}')); },
+      async chat(params) { return JSON.parse(await native.chat(JSON.stringify(params || {}))); }
+    }
+  }).ai;
+  await Promise.all([
+    assert.rejects(transientCtx.status(), /E_TIMEOUT/),
+    assert.rejects(transientCtx.profiles(), /E_TIMEOUT/)
+  ]);
+  assert.equal(probeCalls, 1, 'concurrent initial probes share one in-flight status call');
+  failProbe = false;
+  const recoveredProfile = await transientCtx.configure({
+    action: 'create',
+    name: 'Recovered',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'vendor/recovered',
+    apiKey: 'secret-recovered'
+  });
+  assert.ok(recoveredProfile.profileId && recoveredProfile.profileId !== 'legacy',
+    'recovering from transient ai.status() error enters host-backed mode');
+  assert.ok(!JSON.stringify(transientData.get(STORAGE_KEY)).includes('secret-recovered'),
+    'recovered host mode never stores API key in plugin storage');
+  await transientCtx.configure({ action: 'remove', profileId: recoveredProfile.profileId });
+
+  // H-A5: host-mode profile count enforces MAX_PROFILES (32) cleanly before saving a 33rd profile.
+  native.resetForTests();
+  data.clear();
+  const quotaAi = createProfileContext(ctx).ai;
+  for (const existingProfile of (await quotaAi.profiles()).profiles) {
+    await quotaAi.configure({ action: 'remove', profileId: existingProfile.profileId });
+  }
+  assert.equal((await quotaAi.profiles()).profiles.length, 0);
+  for (let i = 1; i <= 32; i += 1) {
+    await quotaAi.configure({
+      action: 'create',
+      name: `Quota-${i}`,
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: `model-${i}`
+    });
+  }
+  assert.equal((await quotaAi.profiles()).profiles.length, 32);
+  await assert.rejects(
+    quotaAi.configure({
+      action: 'create',
+      name: 'Quota-33',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'model-33'
+    }),
+    (err) => err && err.code === 'E_QUOTA_EXCEEDED'
+  );
+  assert.equal((await createProfileContext(ctx).ai.profiles()).profiles.length, 32,
+    '33rd profile refusal leaves 32 valid profiles intact after reload');
+  console.log('PASS plugin-owned profiles: original host compatibility, migration, credential routing, atomic failures, reload, deletion, transient probe recovery, 32-profile quota and concurrent saves');
 })().catch(error => { console.error(error); process.exitCode = 1; });

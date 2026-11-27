@@ -323,7 +323,20 @@ function createViewController(ctx, holder, options) {
     return contextResolved;
   }
 
+  function safeDecodeURIComponent(raw) {
+    try {
+      return decodeURIComponent(raw);
+    } catch (_error) {
+      return raw;
+    }
+  }
+
   function scheduleContextRefresh() {
+    cachedVaultFiles = [];
+    if (settings.enableScopeBar !== true || !dom) {
+      if (contextRefreshTimer) { clearTimeout(contextRefreshTimer); contextRefreshTimer = null; }
+      return;
+    }
     if (contextRefreshTimer) { clearTimeout(contextRefreshTimer); }
     contextRefreshTimer = setTimeout(() => {
       contextRefreshTimer = null;
@@ -375,7 +388,7 @@ function createViewController(ctx, holder, options) {
 
       let file = null;
       const rawTarget = href.startsWith('wiki:') ? href.slice(5) : href;
-      const cleanPath = decodeURIComponent(rawTarget.split('#')[0] || '').trim();
+      const cleanPath = safeDecodeURIComponent(rawTarget.split('#')[0] || '').trim();
       const frag = targetFragment || (rawTarget.includes('#') ? rawTarget.slice(rawTarget.indexOf('#') + 1).trim() : '');
 
       if (cleanPath && ctx.vault && typeof ctx.vault.get === 'function') {
@@ -438,8 +451,11 @@ function createViewController(ctx, holder, options) {
     refresh();
     try {
       await confirmProposal(ctx, changesStore(), id);
+      cachedVaultFiles = [];
       controller.notify('已按差异确认写入（可随时撤销）');
-      await refreshContext();
+      if (settings.enableScopeBar === true) {
+        await refreshContext();
+      }
     } catch (failure) {
       const msg = errorText(failure);
       toolbarError = msg;
@@ -473,8 +489,11 @@ function createViewController(ctx, holder, options) {
     refresh();
     try {
       await undoProposal(ctx, changesStore(), id);
+      cachedVaultFiles = [];
       controller.notify('已撤销本次写入，内容已恢复');
-      await refreshContext();
+      if (settings.enableScopeBar === true) {
+        await refreshContext();
+      }
     } catch (failure) {
       const msg = errorText(failure);
       toolbarError = msg;
@@ -1564,7 +1583,9 @@ function createViewController(ctx, holder, options) {
       notePicker = null;
       showHistory = false; showModels = false; showSettings = false; settingsDirty = true;
       created = true;
-      refreshContext().catch(() => {});
+      if (settings.enableScopeBar === true) {
+        refreshContext().catch(() => {});
+      }
     } catch (failure) { historyError = errorText(failure); error = `新建对话失败：${historyError}`; }
     finally { historyWorking = false; settingsDirty = true; refresh(); }
     return created;
@@ -1606,7 +1627,9 @@ function createViewController(ctx, holder, options) {
     if (dom && dom.input) { dom.input.value = next.draft || ''; }
     notePicker = null;
     error = ''; pending = ''; activeTool = null; historyRemovalId = '';
-    refreshContext().catch(() => {});
+    if (settings.enableScopeBar === true) {
+      refreshContext().catch(() => {});
+    }
   }
 
   async function openHistory() {
@@ -1849,7 +1872,9 @@ function createViewController(ctx, holder, options) {
         refresh();
       }).catch(() => {});
     }
-    refreshContext().catch(() => {});
+    if (settings.enableScopeBar === true) {
+      refreshContext().catch(() => {});
+    }
     ctx.storage.get('harness.models.v1').then((stored) => {
       if (stored && typeof stored === 'object' && !Array.isArray(stored) && Object.keys(modelLists).length === 0) {
         const next = {};
@@ -1876,6 +1901,7 @@ function createViewController(ctx, holder, options) {
     refreshContext,
     scheduleContextRefresh,
     switchScope,
+    openCitedNote,
     openNotePicker,
     confirmChange,
     rejectChange,

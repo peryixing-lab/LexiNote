@@ -211,4 +211,35 @@ console.log('PASS manifest policy rejects unknown capabilities, network, bad ids
 eq(PluginText.decodeUtf8(new Uint8Array(Buffer.from('插件 🦋 说明', 'utf8'))), '插件 🦋 说明', 'UTF-8 round-trip');
 console.log('PASS the UTF-8 decoder round-trips CJK and astral characters');
 
+// 8. Batch 2 ZIP structural checks: trailing EOCD garbage, LFH-vs-CD mismatch, and scanWorkspaceZip.
+const validPluginZip = makeZip([{ name: 'manifest.json', data: MANIFEST }, { name: 'main.js', data: 'module.exports = {};' }]);
+const trailingEocd = new Uint8Array(Buffer.concat([Buffer.from(validPluginZip), Buffer.from([0xde, 0xad, 0xbe, 0xef])]));
+const trailingScan = PluginZip.scan(trailingEocd);
+ok(!trailingScan.ok, 'archive with trailing bytes after EOCD comment is rejected');
+
+const lfhTamper = Buffer.from(makeZip([
+  { name: 'manifest.json', data: MANIFEST },
+  { name: 'main.js', data: 'module.exports = {};' },
+  { name: 'subdir/safe.js', data: 'console.log(1);' }
+]));
+const lfhIdx = lfhTamper.indexOf(Buffer.from('subdir/safe.js'));
+assert.ok(lfhIdx > 0, 'LFH filename found');
+Buffer.from('../../evil.js').copy(lfhTamper, lfhIdx);
+const mismatchScan = PluginZip.scan(new Uint8Array(lfhTamper));
+ok(!mismatchScan.ok && mismatchScan.problems.some((p) => p.includes('不一致')),
+  'archive with LFH vs Central Directory filename mismatch is rejected');
+
+const wsOk = PluginZip.scanWorkspaceZip(makeZip([
+  { name: 'notes/随手记.md', data: '# Hello\n' },
+  { name: '思维导图/m1.mindmap.json', data: '{}' }
+]));
+ok(wsOk.ok, `scanWorkspaceZip accepts valid workspace ZIP: ${wsOk.problems.join('; ')}`);
+
+const wsTraversal = PluginZip.scanWorkspaceZip(makeZip([{ name: '../evil.md', data: 'x' }]));
+ok(!wsTraversal.ok, 'scanWorkspaceZip rejects traversal path');
+
+const wsSymlink = PluginZip.scanWorkspaceZip(makeZip([{ name: 'notes/link', data: '/etc/passwd', externalAttrs: (0xA1FF0000) >>> 0 }]));
+ok(!wsSymlink.ok, 'scanWorkspaceZip rejects symlink');
+console.log('PASS Batch 2 EOCD, LFH-vs-CD mismatch and workspace ZIP checks pass');
+
 console.log(`\nplugin-install-regression: ${assertions} assertions passed`);

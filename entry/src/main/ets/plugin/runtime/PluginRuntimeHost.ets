@@ -57,12 +57,49 @@ export class PluginRuntimeController {
   private static bootPending: boolean = false;
   private static bootError: string = '';
   private static viewOutcome: string = '';
+  private static readyWaiters: Array<() => void> = [];
+
+  private static resolveReadyWaiters(): void {
+    const waiters = PluginRuntimeController.readyWaiters;
+    PluginRuntimeController.readyWaiters = [];
+    for (const resolve of waiters) {
+      try { resolve(); } catch (error) { /* ignore */ }
+    }
+  }
+
+  private static waitUntilReady(timeoutMs: number): Promise<void> {
+    if (PluginRuntimeController.bridgeState === PluginRuntimeState.READY) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve: () => void): void => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) { return; }
+        settled = true;
+        resolve();
+      };
+      PluginRuntimeController.readyWaiters.push(done);
+      setTimeout(done, timeoutMs);
+    });
+  }
+
+  static isAllowedRuntimeUrl(url: string): boolean {
+    if (url === 'about:blank') { return true; }
+    if (url.startsWith('resource://rawfile/plugin-runtime/index.html')) { return true; }
+    if (url.startsWith('file://') &&
+      (url.endsWith('/plugin-runtime/index.html') || url.includes('/plugin-runtime/index.html?') ||
+      url.includes('/plugin-runtime/index.html#'))) {
+      return true;
+    }
+    return false;
+  }
 
   static attach(controller: webview.WebviewController): void {
     PluginRuntimeController.controller = controller;
     PluginRuntimeController.bridgeState = PluginRuntimeState.READY;
     PluginRuntimeController.lastError = '';
     try { AppStorage.setOrCreate<string>('lexiPluginRuntimeState', PluginRuntimeState.READY); } catch (error) { /* non UI */ }
+    PluginRuntimeController.resolveReadyWaiters();
     hilog.info(DOMAIN, TAG, 'runtime page attached');
   }
 
@@ -162,11 +199,29 @@ export class PluginRuntimeController {
   static async unload(): Promise<void> {
     PluginRuntimeController.session = undefined;
     PluginRuntimeController.inFlight = new Set<string>();
-    try {
-      await PluginRuntimeController.evaluate(PluginRuntimeScript.unloadCall());
-    } catch (error) {
-      // A failed unload must not block disabling the plugin; tracked resources are still released.
-      PluginRuntimeController.log('warn', `unload failed: ${PluginErrors.messageOf(error)}`);
+    const controller = PluginRuntimeController.controller;
+    if (controller && PluginRuntimeController.bridgeState === PluginRuntimeState.READY) {
+      try {
+        await PluginRuntimeController.evaluate(PluginRuntimeScript.unloadCall());
+      } catch (error) {
+        // A failed unload must not block disabling the plugin; tracked resources are still released.
+        PluginRuntimeController.log('warn', `unload failed: ${PluginErrors.messageOf(error)}`);
+      }
+    }
+    if (controller) {
+      try {
+        PluginRuntimeController.bridgeState = PluginRuntimeState.LOADING;
+        try { AppStorage.setOrCreate<string>('lexiPluginRuntimeState', PluginRuntimeState.LOADING); } catch (error) { /* non UI */ }
+        controller.loadUrl($rawfile('plugin-runtime/index.html'));
+        await PluginRuntimeController.waitUntilReady(2000);
+      } catch (error) {
+        PluginRuntimeController.log('warn', `runtime reload failed: ${PluginErrors.messageOf(error)}`);
+        if (PluginRuntimeController.controller === controller &&
+          PluginRuntimeController.bridgeState === PluginRuntimeState.LOADING) {
+          PluginRuntimeController.bridgeState = PluginRuntimeState.READY;
+          PluginRuntimeController.resolveReadyWaiters();
+        }
+      }
     }
   }
 
@@ -263,6 +318,7 @@ export class PluginRuntimeController {
     PluginRuntimeController.requestCounter = 0;
     PluginRuntimeController.lastError = '';
     PluginRuntimeController.diagnostics = [];
+    PluginRuntimeController.resolveReadyWaiters();
   }
 
   static pendingCount(): number {
@@ -313,6 +369,10 @@ export struct PluginRuntimeHost {
         name: 'lexiPluginBridge',
         methodList: ['request', 'log'],
         controller: this.controller
+      })
+      .onLoadIntercept((event: OnLoadInterceptEvent): boolean => {
+        const reqUrl: string = event && event.data ? event.data.getRequestUrl() : '';
+        return !PluginRuntimeController.isAllowedRuntimeUrl(reqUrl);
       })
       .onPageEnd((): void => {
         this.declared = true;

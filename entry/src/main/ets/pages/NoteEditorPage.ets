@@ -147,6 +147,7 @@ export struct NoteEditorPage {
   private conflictResolving: boolean = false;
   private leavingEditor: boolean = false;
   private pendingToolSnippet: string = '';
+  private pendingToolFormat: string = '';
   @State private showAssistantPanel: boolean = false;
   private pendingAssistantOpen: boolean = false;
   private pendingAssistantSnippet: string = '';
@@ -239,6 +240,7 @@ export struct NoteEditorPage {
     this.releaseContinuation();
     this.pendingAssistantOpen = false; this.pendingAssistantSnippet = ''; this.showAssistantPanel = false;
     this.pendingToolSnippet = '';
+    this.pendingToolFormat = '';
     if (this.previousKeyboardMode !== undefined) {
       try { this.getUIContext().setKeyboardAvoidMode(this.previousKeyboardMode); } catch {}
     }
@@ -704,7 +706,32 @@ export struct NoteEditorPage {
     this.restoreEditorSelection(start + snippet.length, start + snippet.length, this.contentText, true);
   }
 
+  private applyToolFormat(action: string): void {
+    if (this.showToolsPanel) {
+      this.pendingToolFormat = action;
+      this.pendingToolSnippet = '';
+      this.showToolsPanel = false;
+      return;
+    }
+    this.showToolsPanel = false;
+    if (this.viewMode === 'live' && this.liveController.applyFormat(action)) {
+      return;
+    }
+    const start = Math.max(0, Math.min(this.selectionStart, this.contentText.length));
+    const end = Math.max(start, Math.min(this.selectionEnd, this.contentText.length));
+    const edit = LexiEditingActions.apply(this.contentText, start, end, action);
+    this.pushHistory(true);
+    this.contentText = edit.content;
+    this.selectionStart = edit.start; this.selectionEnd = edit.end;
+    if (this.viewMode === 'preview') { this.viewMode = 'live'; }
+    this.scheduleSave();
+    this.restoreEditorSelection(edit.start, edit.end, this.contentText, true);
+  }
+
   private insertPendingToolSnippet(): void {
+    const formatAction = this.pendingToolFormat;
+    this.pendingToolFormat = '';
+    if (formatAction) { this.applyToolFormat(formatAction); }
     const snippet = this.pendingToolSnippet;
     this.pendingToolSnippet = '';
     if (snippet) { this.insertSnippet(snippet); }
@@ -1167,15 +1194,15 @@ export struct NoteEditorPage {
     Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
       this.popupAction('撤销', (): void => { this.performUndo(); this.showToolsPanel = false; }, this.undoCount > 0)
       this.popupAction('重做', (): void => { this.performRedo(); this.showToolsPanel = false; }, this.redoCount > 0)
-      this.popupAction('粗体', (): void => { this.insertSnippet(' **重点内容** '); })
-      this.popupAction('一级标题', (): void => { this.insertSnippet('\n# 章节标题\n'); })
-      this.popupAction('二级标题', (): void => { this.insertSnippet('\n## 核心小节\n'); })
-      this.popupAction('待办清单', (): void => { this.insertSnippet('\n- [ ] 待完成事项\n'); })
-      this.popupAction('斜体', (): void => { this.insertSnippet(' *强调内容* '); })
-      this.popupAction('删除线', (): void => { this.insertSnippet(' ~~待修订~~ '); })
+      this.popupAction('粗体', (): void => { this.applyToolFormat('bold'); })
+      this.popupAction('一级标题', (): void => { this.applyToolFormat('h1'); })
+      this.popupAction('二级标题', (): void => { this.applyToolFormat('h2'); })
+      this.popupAction('待办清单', (): void => { this.applyToolFormat('todo'); })
+      this.popupAction('斜体', (): void => { this.applyToolFormat('italic'); })
+      this.popupAction('删除线', (): void => { this.applyToolFormat('strike'); })
       this.popupAction('分割线', (): void => { this.insertSnippet('\n\n---\n\n'); })
       if (this.editorTier !== 'simple') {
-        this.popupAction('高亮', (): void => { this.insertSnippet(' ==关键考点== '); })
+        this.popupAction('高亮', (): void => { this.applyToolFormat('highlight'); })
         this.popupAction('公式', (): void => { this.insertSnippet('\n$$f(n) = O(n \\log n)$$\n'); })
         this.popupAction('代码块', (): void => { this.insertSnippet('\n```\n\n```\n'); })
         this.popupAction('提示框', (): void => { this.insertSnippet('\n> [!NOTE] 知识要点\n> 在此记录要点\n'); })
@@ -1632,7 +1659,7 @@ export struct NoteEditorPage {
   private editorHidden(): void {
     this.pageVisible = false; this.focusRevision++;
     this.releaseContinuation();
-    this.pendingToolSnippet = ''; this.pendingAssistantOpen = false; this.pendingAssistantSnippet = '';
+    this.pendingToolSnippet = ''; this.pendingToolFormat = ''; this.pendingAssistantOpen = false; this.pendingAssistantSnippet = '';
     this.showToolsPanel = false; this.showAssistantPanel = false;
   }
 
@@ -1827,19 +1854,22 @@ export struct NoteEditorPage {
             backgroundColor: this.palette.surface,
             onDisappear: (): void => { this.outlineSheetClosed(); }
           })
+        // Dedicated zero-size hosts prevent sheet bindings from overwriting each other.
+        Column() {}.width(0).height(0)
+          .bindSheet($$this.showAssistantPanel, this.assistantSheet, {
+            height: SheetSize.LARGE, dragBar: true, showClose: true, title: { title: '语音与本地整理' },
+            backgroundColor: this.palette.surface, onDisappear: (): void => { this.assistantDisappeared(); }
+          })
+        Column() {}.width(0).height(0)
+          .bindSheet($$this.showHistorySheet, this.historySheetContent, {
+            height: SheetSize.LARGE, dragBar: true, showClose: true,
+            backgroundColor: this.palette.surface
+          })
       }.width('100%').height('100%')
     }
     .hideBackButton(true)
     .onShown((): void => { this.editorShown(); })
     .onHidden((): void => { this.editorHidden(); })
-    .bindSheet($$this.showAssistantPanel, this.assistantSheet, {
-      height: SheetSize.LARGE, dragBar: true, showClose: true, title: { title: '语音与本地整理' },
-      backgroundColor: this.palette.surface, onDisappear: (): void => { this.assistantDisappeared(); }
-    })
-    .bindSheet($$this.showHistorySheet, this.historySheetContent, {
-      height: SheetSize.LARGE, dragBar: true, showClose: true,
-      backgroundColor: this.palette.surface
-    })
     .onKeyEventDispatch((event: KeyEvent): boolean => this.handleShortcut(event))
     .onBackPressed((): boolean => {
       this.leaveEditor();

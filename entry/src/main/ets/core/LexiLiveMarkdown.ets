@@ -14,6 +14,7 @@ export class LexiLiveEditorController {
   setTextSelection: (start: number, end: number) => void = (_start: number, _end: number): void => {};
   insert: (snippet: string) => void = (_snippet: string): void => {};
   finishEditing: () => void = (): void => {};
+  applyFormat: (action: string) => boolean = (_action: string): boolean => false;
   // Plugin editor facade hooks; the live editor assigns real implementations on mount.
   getText: () => string = (): string => '';
   getSelection: () => LexiLiveSelection = (): LexiLiveSelection => new LexiLiveSelection();

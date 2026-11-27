@@ -6,8 +6,17 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { PluginInstallResult, PluginKind, PluginLimits, PluginManifest, PluginRecord, PluginState } from '../model/PluginModels';
 import { PluginErrorCode, PluginErrors } from '../model/PluginErrors';
 import { PluginRegistry } from '../core/PluginRegistry';
+import { PluginPermissionService } from '../core/PluginPermissionService';
+import { PluginAiService } from '../ai/PluginAiService';
 import { PluginManifestService, PluginText } from './PluginManifestService';
 import { PluginZip, PluginZipEntry, PluginZipScan } from './PluginZip';
+
+class WalkSummary {
+  items: string[] = [];
+  fileCount: number = 0;
+  totalBytes: number = 0;
+  symlinkPath: string = '';
+}
 
 /**
  * Local-only plugin installer (P14).
@@ -110,27 +119,56 @@ export class PluginInstallService {
     }
   }
 
-  private static walk(directory: string, prefix: string, collected: string[]): void {
+  private static walkTree(directory: string, prefix: string, summary: WalkSummary, skipMetadata: boolean): void {
     for (const name of PluginInstallService.listNames(directory)) {
+      if (summary.symlinkPath.length > 0) { return; }
       const path = `${directory}/${name}`;
-      let isDirectory = false;
-      try {
-        isDirectory = fs.statSync(path).isDirectory();
-      } catch (error) {
-        isDirectory = false;
-      }
       const relative = prefix.length > 0 ? `${prefix}/${name}` : name;
-      if (isDirectory) {
-        collected.push(`${relative}/`);
-        PluginInstallService.walk(path, relative, collected);
-      } else {
-        collected.push(relative);
+      let stat: fs.Stat | undefined = undefined;
+      try {
+        stat = fs.lstatSync(path);
+      } catch (error) {
+        stat = undefined;
       }
+      if (!stat) { continue; }
+      if (stat.isSymbolicLink()) {
+        summary.symlinkPath = relative;
+        return;
+      }
+      if (stat.isDirectory()) {
+        summary.items.push(`${relative}/`);
+        PluginInstallService.walkTree(path, relative, summary, skipMetadata);
+      } else {
+        summary.items.push(relative);
+        if (!skipMetadata || !PluginZip.isArchiveMetadata(relative)) {
+          summary.fileCount++;
+          summary.totalBytes += stat.size;
+        }
+      }
+    }
+  }
+
+  private static walk(directory: string, prefix: string, collected: string[]): void {
+    const summary = new WalkSummary();
+    PluginInstallService.walkTree(directory, prefix, summary, false);
+    for (const item of summary.items) {
+      collected.push(item);
     }
   }
 
   /** Verifies the extracted tree matches exactly what the scanner approved. */
   private static verifyExtraction(scan: PluginZipScan, extractDir: string): string[] {
+    const fullSummary = new WalkSummary();
+    PluginInstallService.walkTree(extractDir, '', fullSummary, false);
+    if (fullSummary.symlinkPath.length > 0) {
+      return [`不允许符号链接：${fullSummary.symlinkPath}`];
+    }
+    if (fullSummary.fileCount > PluginLimits.MAX_ZIP_ENTRIES) {
+      return [`解压文件数量超过上限（${PluginLimits.MAX_ZIP_ENTRIES}）`];
+    }
+    if (fullSummary.totalBytes > PluginLimits.MAX_ZIP_BYTES) {
+      return [`解压后体积超过上限（${PluginLimits.MAX_ZIP_BYTES} 字节）`];
+    }
     const root = scan.commonRoot.length > 0 ? `${extractDir}/${scan.commonRoot}` : extractDir;
     if (!fs.accessSync(root)) { return ['解压目录不存在']; }
     const expected: string[] = [];
@@ -186,7 +224,7 @@ export class PluginInstallService {
   }
 
   private static buildRecord(manifest: PluginManifest, kind: string, directory: string, sha256: string,
-    source: string): PluginRecord {
+    source: string, resetTrust: boolean = false): PluginRecord {
     const previous = PluginInstallService.existingRecord(manifest.id);
     const record = new PluginRecord();
     record.id = manifest.id;
@@ -198,11 +236,11 @@ export class PluginInstallService {
     record.description = manifest.description;
     record.author = manifest.author;
     record.requestedCapabilities = manifest.capabilities.slice(0);
-    record.grantedCapabilities = previous
+    record.grantedCapabilities = (!resetTrust && previous)
       ? previous.grantedCapabilities.filter((capability: string): boolean =>
         manifest.capabilities.includes(capability))
       : [];
-    record.vaultScopes = previous ? previous.vaultScopes.slice(0) : [];
+    record.vaultScopes = (!resetTrust && previous) ? previous.vaultScopes.slice(0) : [];
     record.enabled = false;
     record.state = PluginState.INSTALLED_DISABLED;
     record.installedAt = previous ? previous.installedAt : Date.now();
@@ -284,6 +322,9 @@ export class PluginInstallService {
           `（插件目录内：${PluginInstallService.listNames(root).slice(0, 8).join(', ')}）`;
         return result;
       }
+      const newSha256 = PluginInstallService.sha256(bytes);
+      const previous = PluginInstallService.existingRecord(manifest.id);
+      const replacedDifferentPackage = previous !== undefined && previous.sha256 !== newSha256;
       const target = PluginInstallService.pluginDirectory(context, manifest.id);
       PluginInstallService.ensureDirectory(PluginInstallService.pluginsRoot(context));
       PluginInstallService.removeDirectory(target);
@@ -292,12 +333,23 @@ export class PluginInstallService {
       // 移入插件目录后清掉，避免插件目录里出现读者解释不了的文件。
       PluginInstallService.dropArchiveMetadata(target);
 
+      if (replacedDifferentPackage) {
+        await PluginPermissionService.clearAll(manifest.id);
+        try {
+          await PluginAiService.clear(manifest.id);
+        } catch (error) {
+          // Best effort when the previous package had no stored AI secret.
+        }
+      }
       const record = PluginInstallService.buildRecord(manifest, kind, target,
-        PluginInstallService.sha256(bytes), 'file');
+        newSha256, 'file', replacedDifferentPackage);
       await PluginRegistry.upsert(record);
       result.ok = true;
       result.pluginId = record.id;
       result.record = record;
+      if (replacedDifferentPackage) {
+        result.warnings.push('检测到同名插件包内容已变更，已重置该插件的全部权限授权与 AI 密钥，请重新审查后启用');
+      }
       if (record.grantedCapabilities.length === 0 && record.requestedCapabilities.length > 0) {
         result.warnings.push('插件已安装但未授予任何能力，请在插件设置中逐项授权');
       }

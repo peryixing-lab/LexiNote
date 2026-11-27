@@ -867,6 +867,31 @@ const tests = [
  assert.equal((await S.getNoteById(target.id)).content,'target');
  assert.equal(files.get(target.path),'target');
  }]
+ ,['frontmatter id never overwrites note.id or writes outside the sandbox notes directory',async()=>{
+ const target=note('stable-id-1','原内容');
+ const malicious='---\nid: "../../../evil"\ntitle: 恶意标题\ntags: [safe]\n---\n正文内容';
+ Frontmatter.apply(target,malicious);
+ assert.equal(target.id,'stable-id-1');
+ assert.equal(target.title,'恶意标题');
+ assert.deepEqual(target.tags,['safe']);
+ const saved=await S.saveNote(context,target);
+ assert.equal(saved.id,'stable-id-1');
+ assert.ok(saved.path.startsWith(context.filesDir+'/vaults/'));
+ assert.ok(!files.has(context.filesDir+'/vaults/default-vault/notes/../../../evil.md'));
+ assert.equal(files.has('/sandbox/evil.md'),false);
+ const traversed=note('../../../escape-id','穿越编号');
+ const sanitized=await S.saveNote(context,traversed);
+ assert.notEqual(sanitized.id,'../../../escape-id');
+ assert.ok(sanitized.path.includes('/notes/'+sanitized.id+'.md'));
+ }]
+ ,['duplicateNote keeps original note untouched even when frontmatter contains original id',async()=>{
+ await S.ensureCleanStart(context);
+ const original=await S.saveNote(context,note('dup-origin','---\nid: "dup-origin"\ntitle: 原篇\n---\n\n原始正文'));
+ const copy=await S.duplicateNote(context,original.id);
+ assert.notEqual(copy.id,original.id);
+ assert.equal((await S.getNoteById(original.id)).content.includes('原始正文'),true);
+ assert.equal((await S.getNotes()).filter(item=>item.trashedAt===0).length,2);
+ }]
 
 ];
 (async()=>{for(const [name,run] of tests){reset();await run();console.log('PASS '+name);}console.log(`${tests.length} core regression checks passed. Mocked filesystem/RDB; no device performance claim.`);})().catch(error=>{console.error(error);process.exitCode=1;});

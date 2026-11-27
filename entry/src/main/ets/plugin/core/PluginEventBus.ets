@@ -47,6 +47,15 @@ export class PluginEventBus {
     return existed;
   }
 
+  static unsubscribeForPlugin(pluginId: string, subscriptionId: number): boolean {
+    const listener = PluginEventBus.listeners.get(subscriptionId);
+    if (!listener) { return false; }
+    if (listener.pluginId !== pluginId) {
+      throw PluginErrors.raise(PluginErrorCode.PERMISSION_DENIED, '无权取消其他插件的事件订阅');
+    }
+    return PluginEventBus.unsubscribe(subscriptionId);
+  }
+
   static unsubscribePlugin(pluginId: string): number {
     let removed = 0;
     for (const listener of Array.from(PluginEventBus.listeners.values())) {

@@ -389,6 +389,30 @@ suite.test('keeps the canonical "<code>: <message>" shape for host failures', as
   }
 });
 
+suite.test('fails fast when bridge.request returns synchronous accepted:false rejection ACK', async () => {
+  const handle = createRuntime({ requestTimeoutMs: 5000 });
+  const { runtime, host } = handle;
+  try {
+    await handle.boot({ sourceCode: IDLE_PLUGIN, files: [makeFile('f1', 'a.md')] });
+    const context = globalThis.__runtimeCtx;
+    globalThis.lexiPluginBridge = {
+      request() {
+        return JSON.stringify({ accepted: false, code: 'E_PROTOCOL', message: 'sync host reject' });
+      },
+      log(level, message) {
+        host.bridge.log(level, message);
+      }
+    };
+    const started = Date.now();
+    const error = await rejectsWith(context.vault.read('a.md'), 'E_PROTOCOL');
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 200, `sync rejection must not wait for 5000ms timeout (took ${elapsed}ms)`);
+    assert.equal(error.message, 'E_PROTOCOL: sync host reject');
+  } finally {
+    await runtime.unload();
+  }
+});
+
 suite.run().then((summary) => {
   if (summary.failed > 0) {
     process.exitCode = 1;

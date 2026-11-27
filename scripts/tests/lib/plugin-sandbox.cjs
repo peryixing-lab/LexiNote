@@ -24,12 +24,31 @@ function createSandbox() {
 
   function fileStat(p) {
     if (!state.files.has(p) && !state.directories.has(p) && !state.symlinks.has(p)) throw new Error('ENOENT ' + p);
+    const val = state.files.get(p);
+    const byteSize = val === undefined ? 0 : (Buffer.isBuffer(val) || ArrayBuffer.isView(val) || val instanceof ArrayBuffer
+      ? Buffer.byteLength(val)
+      : Buffer.byteLength(String(val)));
     return {
-      size: Buffer.byteLength(state.files.get(p) || ''), mtime: Date.now() / 1000,
+      size: byteSize, mtime: Date.now() / 1000,
       isDirectory: () => state.directories.has(p),
       isFile: () => state.files.has(p) && !state.symlinks.has(p),
       isSymbolicLink: () => state.symlinks.has(p)
     };
+  }
+
+  function listNamesSync(p) {
+    const prefix = p + '/';
+    return [...new Set([...state.files.keys(), ...state.directories, ...state.symlinks.keys()]
+      .filter((x) => x.startsWith(prefix) && x !== p)
+      .map((x) => x.slice(prefix.length).split('/')[0]))];
+  }
+
+  function removeDirSync(dirPath) {
+    const prefix = dirPath + '/';
+    state.directories.delete(dirPath);
+    for (const d of [...state.directories]) { if (d.startsWith(prefix)) state.directories.delete(d); }
+    for (const f of [...state.files.keys()]) { if (f === dirPath || f.startsWith(prefix)) state.files.delete(f); }
+    for (const s of [...state.symlinks.keys()]) { if (s === dirPath || s.startsWith(prefix)) state.symlinks.delete(s); }
   }
 
   const fakeFs = {
@@ -39,16 +58,18 @@ function createSandbox() {
       for (let i = 1; i <= parts.length; i++) { state.directories.add(parts.slice(0, i).join('/') || '/'); }
     },
     async mkdir(p) { fakeFs.mkdirSync(p); },
-    stat: async (p) => fileStat(p), lstat: async (p) => fileStat(p),
+    rmdirSync: removeDirSync,
+    stat: async (fdOrPath) => typeof fdOrPath === 'number' ? fileStat(state.handles.get(fdOrPath)) : fileStat(fdOrPath),
+    lstat: async (fdOrPath) => typeof fdOrPath === 'number' ? fileStat(state.handles.get(fdOrPath)) : fileStat(fdOrPath),
     statSync: fileStat, lstatSync: fileStat,
-    readText: async (p) => state.files.get(p),
-    async listFile(p) {
-      return [...new Set([...state.files.keys(), ...state.directories, ...state.symlinks.keys()]
-        .filter((x) => x.startsWith(p + '/') && x !== p).map((x) => x.slice(p.length + 1).split('/')[0]))];
-    },
-    openSync(p) {
+    readText: async (p) => { const v = state.files.get(p); return Buffer.isBuffer(v) ? v.toString('utf8') : v; },
+    readTextSync: (p) => { const v = state.files.get(p); return Buffer.isBuffer(v) ? v.toString('utf8') : v; },
+    listFile: async (p) => listNamesSync(p),
+    listFileSync: listNamesSync,
+    openSync(p, mode) {
       const fd = state.handles.size + 1; state.handles.set(fd, p);
-      if (!p.endsWith('/lexinote-mutation.lock')) state.files.set(p, '');
+      const isReadOnly = mode === 0;
+      if (!isReadOnly && !p.endsWith('/lexinote-mutation.lock')) state.files.set(p, '');
       return {
         fd,
         tryLock() {
@@ -58,15 +79,69 @@ function createSandbox() {
         unlock() { state.nativeLocks.delete(p); }
       };
     },
-    writeSync(fd, text) { state.files.set(state.handles.get(fd), text); return Buffer.byteLength(text); },
+    async open(p, mode) { return fakeFs.openSync(p, mode); },
+    readSync(fd, buffer) {
+      const p = state.handles.get(fd);
+      const val = state.files.get(p);
+      if (val === undefined) return 0;
+      const src = Buffer.isBuffer(val) ? val : (val instanceof ArrayBuffer ? Buffer.from(new Uint8Array(val)) : Buffer.from(String(val), 'utf8'));
+      const dst = new Uint8Array(buffer);
+      const count = Math.min(src.length, dst.byteLength);
+      dst.set(src.subarray(0, count));
+      return count;
+    },
+    async read(fd, buffer) { return fakeFs.readSync(fd, buffer); },
+    writeSync(fd, data) {
+      const p = state.handles.get(fd);
+      if (data instanceof ArrayBuffer) {
+        const buf = Buffer.from(new Uint8Array(data));
+        state.files.set(p, buf);
+        return buf.length;
+      }
+      if (ArrayBuffer.isView(data)) {
+        const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+        state.files.set(p, buf);
+        return buf.length;
+      }
+      state.files.set(p, data);
+      return Buffer.byteLength(data);
+    },
     fsyncSync() {},
     closeSync(file) {
-      if (state.nativeLocks.get(state.handles.get(file.fd)) === file.fd) state.nativeLocks.delete(state.handles.get(file.fd));
+      const fd = typeof file === 'number' ? file : file.fd;
+      if (state.nativeLocks.get(state.handles.get(fd)) === fd) state.nativeLocks.delete(state.handles.get(fd));
     },
-    readTextSync: (p) => state.files.get(p),
-    renameSync(from, to) { state.files.set(to, state.files.get(from)); state.files.delete(from); },
-    unlinkSync(p) { state.files.delete(p); },
-    OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4, READ_WRITE: 8 }
+    async close(file) { fakeFs.closeSync(file); },
+    renameSync(from, to) {
+      if (state.directories.has(from)) {
+        removeDirSync(to);
+        const fromPrefix = from + '/';
+        fakeFs.mkdirSync(to);
+        for (const d of [...state.directories]) {
+          if (d.startsWith(fromPrefix)) {
+            state.directories.delete(d);
+            fakeFs.mkdirSync(to + '/' + d.slice(fromPrefix.length));
+          }
+        }
+        state.directories.delete(from);
+        for (const [k, v] of [...state.files.entries()]) {
+          if (k.startsWith(fromPrefix)) {
+            state.files.delete(k);
+            state.files.set(to + '/' + k.slice(fromPrefix.length), v);
+          }
+        }
+        for (const [k, v] of [...state.symlinks.entries()]) {
+          if (k.startsWith(fromPrefix)) {
+            state.symlinks.delete(k);
+            state.symlinks.set(to + '/' + k.slice(fromPrefix.length), v);
+          }
+        }
+        return;
+      }
+      state.files.set(to, state.files.get(from)); state.files.delete(from);
+    },
+    unlinkSync(p) { state.files.delete(p); state.symlinks.delete(p); },
+    OpenMode: { READ_ONLY: 0, CREATE: 1, WRITE_ONLY: 2, TRUNC: 4, READ_WRITE: 8 }
   };
 
   const db = {
@@ -170,7 +245,62 @@ function createSandbox() {
       }
     },
     '@kit.AbilityKit': { common: {}, bundleManager: {}, wantConstant: {} },
-    '@kit.BasicServicesKit': { pasteboard: { getSystemPasteboard: () => ({ setData: async () => {} }), createData: () => ({}) } },
+    '@kit.BasicServicesKit': {
+      pasteboard: { getSystemPasteboard: () => ({ setData: async () => {} }), createData: () => ({}) },
+      zlib: {
+        async decompressFile(zipPath, extractDir) {
+          const raw = state.files.get(zipPath);
+          if (!raw) throw new Error('ENOENT ' + zipPath);
+          const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+          const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+          let eocd = -1;
+          for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+            if (view.getUint32(i, true) === 0x06054b50 && i + 22 + view.getUint16(i + 20, true) === buf.length) {
+              eocd = i; break;
+            }
+          }
+          if (eocd < 0) throw new Error('invalid zip eocd');
+          const count = view.getUint16(eocd + 10, true);
+          let cursor = view.getUint32(eocd + 16, true);
+          fakeFs.mkdirSync(extractDir);
+          for (let idx = 0; idx < count; idx++) {
+            const comp = view.getUint32(cursor + 20, true);
+            const nameLen = view.getUint16(cursor + 28, true);
+            const extraLen = view.getUint16(cursor + 30, true);
+            const commentLen = view.getUint16(cursor + 32, true);
+            const extAttr = view.getUint32(cursor + 38, true);
+            const lfh = view.getUint32(cursor + 42, true);
+            const name = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
+            const lfhNameLen = view.getUint16(lfh + 26, true);
+            const lfhExtraLen = view.getUint16(lfh + 28, true);
+            const payload = buf.subarray(lfh + 30 + lfhNameLen + lfhExtraLen, lfh + 30 + lfhNameLen + lfhExtraLen + comp);
+            const dest = `${extractDir}/${name.replace(/\/+$/, '')}`;
+            if (name.endsWith('/')) {
+              fakeFs.mkdirSync(dest);
+            } else {
+              fakeFs.mkdirSync(path.posix.dirname(dest));
+              if (((extAttr >>> 16) & 0xF000) === 0xA000) {
+                state.symlinks.set(dest, payload.toString('utf8'));
+              } else {
+                state.files.set(dest, Buffer.from(payload));
+              }
+            }
+            cursor += 46 + nameLen + extraLen + commentLen;
+          }
+        }
+      }
+    },
+    '@kit.CryptoArchitectureKit': {
+      cryptoFramework: {
+        createMd(alg) {
+          const hash = crypto.createHash(String(alg || 'SHA256').toLowerCase());
+          return {
+            updateSync(blob) { hash.update(Buffer.from(blob.data)); },
+            digestSync() { return { data: new Uint8Array(hash.digest()) }; }
+          };
+        }
+      }
+    },
     '@kit.FormKit': { formBindingData: { createFormBindingData: (data) => data }, formProvider: { getPublishedRunningFormInfos: async () => [] } },
     '@kit.PerformanceAnalysisKit': { hilog: { warn() {}, info() {}, error() {}, debug() {} } },
     '@kit.ArkUI': { promptAction: {}, display: { getDefaultDisplaySync: () => ({ densityPixels: 2 }) }, window: {} },

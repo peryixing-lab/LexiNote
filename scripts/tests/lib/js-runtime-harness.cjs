@@ -1114,6 +1114,7 @@ function createRuntime(options) {
       protocol: 1,
       pluginId,
       kind,
+      ...(typeof input.platform === 'string' ? { platform: input.platform } : {}),
       token: input.token || 'token-1',
       runtimeVersion: '1',
       capabilities: Array.isArray(input.capabilities) ? input.capabilities : DEFAULT_CAPABILITIES.slice(),

@@ -3,6 +3,7 @@ import { picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { LexiStorageService } from '../../core/LexiStorageService';
 import {
+  PluginCapability,
   PluginCoreEvent,
   PluginInstallResult,
   PluginKind,
@@ -202,6 +203,10 @@ export class PluginManager {
       return result;
     }
     const installed = await PluginInstallService.installZip(context, uri);
+    if (installed.ok && installed.record && !installed.record.enabled &&
+      PluginManager.activePluginId === installed.pluginId) {
+      await PluginManager.disable(installed.pluginId);
+    }
     PluginManager.note(installed.pluginId || 'install', installed.ok
       ? `已安装 ${installed.pluginId}`
       : `安装被拒绝：${installed.error}`);
@@ -263,33 +268,54 @@ export class PluginManager {
     try {
       boot.stylesCss = PluginInstallService.readFileText(`${record.directory}/styles.css`);
     } catch (error) { boot.stylesCss = ''; }
-    boot.dataJson = await PluginDataStore.snapshot(record.id, session.vaultId);
-    if (record.id === 'lexinote.harness') {
-      // Legacy 1.4 stored provider keys here. Keep them out of the page's boot mirror; the
-      // plugin reads the record through the storage RPC and migrates it on activation.
-      boot.dataJson = PluginAiService.stripLegacyProviderData(boot.dataJson);
+    const vaultAllowed: boolean = session.vaultId.length > 0 &&
+      (session.vaultScopes.length === 0 || session.vaultScopes.includes(session.vaultId));
+    const canPluginStorage: boolean = session.capabilities.includes(PluginCapability.PLUGIN_STORAGE);
+    const canVaultRead: boolean = session.capabilities.includes(PluginCapability.VAULT_READ);
+    const canWorkspaceViews: boolean = session.capabilities.includes(PluginCapability.WORKSPACE_VIEWS);
+    const canEditorRead: boolean = session.capabilities.includes(PluginCapability.EDITOR_READ);
+    if (canPluginStorage) {
+      boot.dataJson = await PluginDataStore.snapshot(record.id, session.vaultId);
+      if (record.id === 'lexinote.harness') {
+        // Legacy 1.4 stored provider keys here. Keep them out of the page's boot mirror; the
+        // plugin reads the record through the storage RPC and migrates it on activation.
+        boot.dataJson = PluginAiService.stripLegacyProviderData(boot.dataJson);
+      }
+      boot.settingsJson = await PluginDataStore.get(record.id, 'plugin-data', session.vaultId);
+      if (boot.settingsJson.length === 0) { boot.settingsJson = 'null'; }
+    } else {
+      boot.dataJson = '{}';
+      boot.settingsJson = 'null';
     }
-    boot.settingsJson = await PluginDataStore.get(record.id, 'plugin-data', session.vaultId);
-    if (boot.settingsJson.length === 0) { boot.settingsJson = 'null'; }
-    try {
-      const files = await LexiVaultAdapter.listMarkdown(session.vaultId);
-      boot.filesJson = JSON.stringify(files);
-    } catch (error) {
+    if (vaultAllowed && canVaultRead) {
+      try {
+        const files = await LexiVaultAdapter.listMarkdown(session.vaultId);
+        boot.filesJson = JSON.stringify(files);
+      } catch (error) {
+        boot.filesJson = '[]';
+        boot.warnings.push(`无法读取知识库文件列表：${PluginErrors.messageOf(error)}`);
+      }
+    } else {
       boot.filesJson = '[]';
-      boot.warnings.push(`无法读取知识库文件列表：${PluginErrors.messageOf(error)}`);
     }
     const handle = LexiEditorBridge.active();
-    if (handle && handle.noteId.length > 0) {
+    const handleVault: string = handle ? (handle.vaultId.length > 0 ? handle.vaultId : session.vaultId) : '';
+    const handleInScope: boolean = handle !== undefined && handleVault.length > 0 &&
+      (session.vaultScopes.length === 0 || session.vaultScopes.includes(handleVault));
+    if (handleInScope && handle !== undefined && handle.noteId.length > 0 && (canWorkspaceViews || canVaultRead)) {
       try {
-        const ref = await LexiVaultAdapter.getById(handle.vaultId, handle.noteId);
+        const ref = await LexiVaultAdapter.getById(handleVault, handle.noteId);
         boot.activeFileJson = ref ? JSON.stringify(ref) : 'null';
       } catch (error) {
         boot.activeFileJson = 'null';
       }
+    } else {
+      boot.activeFileJson = 'null';
+    }
+    if (handleInScope && handle !== undefined && canEditorRead) {
       const draft = handle.draft();
       boot.editorJson = JSON.stringify(draft);
     } else {
-      boot.activeFileJson = 'null';
       boot.editorJson = 'null';
     }
     boot.runtimeVersion = record.runtimeVersion;

@@ -16,6 +16,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const {
   ROOT,
   createRuntime,
@@ -23,6 +24,7 @@ const {
   rejectsWith,
   makeFile
 } = require('./lib/js-runtime-harness.cjs');
+const { createSandbox } = require('./lib/plugin-sandbox.cjs');
 
 const suite = createSuite('plugin-security-regression');
 
@@ -270,6 +272,267 @@ suite.test('malformed host input never throws out of the runtime', async () => {
   } finally {
     await runtime.unload();
   }
+});
+
+function buildStoredZip(files) {
+  const crcTable = (() => {
+    const table = new Int32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      table[i] = c;
+    }
+    return table;
+  })();
+  const crc32 = (buf) => {
+    let crc = -1;
+    for (const b of buf) crc = (crc >>> 8) ^ crcTable[(crc ^ b) & 0xFF];
+    return (crc ^ -1) >>> 0;
+  };
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, content] of files) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const dataBuf = Buffer.from(content, 'utf8');
+    const crc = crc32(dataBuf);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(0, 8);
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(dataBuf.length, 18);
+    lh.writeUInt32LE(dataBuf.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    locals.push(lh, nameBuf, dataBuf);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt32LE(crc, 16);
+    ch.writeUInt32LE(dataBuf.length, 20);
+    ch.writeUInt32LE(dataBuf.length, 24);
+    ch.writeUInt16LE(nameBuf.length, 28);
+    ch.writeUInt32LE(offset, 42);
+    centrals.push(ch, nameBuf);
+    offset += lh.length + nameBuf.length + dataBuf.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, eocd]);
+}
+
+suite.test('WebView runtime bundle freezes __lexiRuntime and omits __inspect outside Node', async () => {
+  const handle = createRuntime();
+  try {
+    assert.equal(Object.isFrozen(handle.runtime), true, '__lexiRuntime must be frozen');
+    assert.throws(() => {
+      'use strict';
+      handle.runtime.boot = () => {};
+    }, TypeError);
+  } finally {
+    await handle.runtime.unload();
+  }
+
+  const bundlePath = path.join(ROOT, 'entry/src/main/resources/rawfile/plugin-runtime/runtime.bundle.js');
+  const bundleCode = fs.readFileSync(bundlePath, 'utf8');
+  const win = {};
+  const ctx = {
+    window: win,
+    globalThis: undefined,
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    TextDecoder,
+    TextEncoder,
+    document: { createElement: () => ({ style: {}, classList: { add() {} }, setAttribute() {} }), head: { appendChild() {} }, body: { appendChild() {} } }
+  };
+  ctx.globalThis = ctx;
+  ctx.window.document = ctx.document;
+  vm.runInNewContext(bundleCode, ctx);
+  assert.ok(ctx.__lexiRuntime, 'runtime must attach to WebView globalThis');
+  assert.equal(Object.isFrozen(ctx.__lexiRuntime), true, 'WebView __lexiRuntime must be frozen');
+  assert.equal(ctx.__lexiRuntime.__inspect, undefined, 'WebView must not expose __inspect');
+  assert.equal(ctx.__lexiRuntime.inspect, undefined, 'WebView must not expose inspect');
+  assert.throws(() => {
+    'use strict';
+    ctx.__lexiRuntime = { forged: true };
+  }, TypeError, 'WebView __lexiRuntime binding must be non-writable');
+});
+
+suite.test('PluginManager.buildBoot omits files, activeFile and editor data without grants or outside vaultScopes', async () => {
+  const box = createSandbox();
+  box.reset();
+  const S = box.prepareStorage();
+  const { VaultItem, NoteItem } = box.load('core/LexiModels');
+  const { PluginRecord, PluginState, PluginCapability } = box.load('plugin/model/PluginModels');
+  const { LexiEditorBridge, PluginEditorHandle } = box.load('plugin/adapters/LexiEditorBridge');
+  const bootCaptures = [];
+  box.override('plugin/runtime/PluginRuntimeHost', {
+    PluginRuntimeController: {
+      isReady: () => true,
+      state: () => 'ready',
+      async boot(boot) { bootCaptures.push(boot); },
+      async unload() {},
+      async sendEvent() {},
+      async runCommand() {},
+      reset() {}
+    }
+  });
+  box.override('plugin/runtime/PluginInstallService', {
+    PluginInstallService: {
+      readManifestJson: async () => JSON.stringify({ id: 'boot.gate' }),
+      readSource: async () => 'module.exports = {};',
+      readFileText: () => ''
+    }
+  });
+  const { PluginRegistry } = box.load('plugin/core/PluginRegistry');
+  const { PluginManager } = box.load('plugin/core/PluginManager');
+  const { PluginDataStore } = box.load('plugin/core/PluginDataStore');
+
+  const vaultA = await S.createVault(box.contexts, 'VaultA', '');
+  await S.setActiveVaultId(vaultA.id);
+  const note = new NoteItem();
+  note.id = 'boot-note'; note.vaultId = vaultA.id; note.title = '秘密笔记'; note.content = 'top secret body';
+  await S.saveNote(box.contexts, note);
+
+  const handle = new PluginEditorHandle();
+  handle.editorId = 'ed-1'; handle.noteId = 'boot-note'; handle.vaultId = vaultA.id;
+  handle.getContent = () => 'top secret body'; handle.getBaseContent = () => 'top secret body';
+  handle.isVisible = () => true; handle.isFocused = () => true;
+  handle.getSelection = () => ({ from: 0, to: 0 });
+  LexiEditorBridge.register(handle);
+
+  await PluginManager.init(box.contexts);
+  const rec = new PluginRecord();
+  rec.id = 'boot.gate'; rec.name = 'Boot Gate'; rec.state = PluginState.INSTALLED_DISABLED;
+  rec.requestedCapabilities = [
+    PluginCapability.VAULT_READ, PluginCapability.WORKSPACE_VIEWS,
+    PluginCapability.EDITOR_READ, PluginCapability.PLUGIN_STORAGE, PluginCapability.UI_VIEWS
+  ];
+  await PluginRegistry.upsert(rec);
+  await PluginDataStore.set('boot.gate', 'plugin-data', '{"token":"owned"}', vaultA.id);
+  await PluginManager.grant('boot.gate', PluginCapability.UI_VIEWS);
+  await PluginManager.enable('boot.gate');
+  assert.equal(bootCaptures.length, 1);
+  assert.equal(bootCaptures[0].filesJson, '[]');
+  assert.equal(bootCaptures[0].activeFileJson, 'null');
+  assert.equal(bootCaptures[0].editorJson, 'null');
+  assert.equal(bootCaptures[0].dataJson, '{}');
+  assert.equal(bootCaptures[0].settingsJson, 'null');
+
+  await PluginManager.disable('boot.gate');
+  await PluginManager.grantAll('boot.gate');
+  PluginRegistry.mutable('boot.gate').vaultScopes = ['another-vault-only'];
+  await PluginManager.enable('boot.gate');
+  assert.equal(bootCaptures.length, 2);
+  assert.equal(bootCaptures[1].filesJson, '[]');
+  assert.equal(bootCaptures[1].activeFileJson, 'null');
+  assert.equal(bootCaptures[1].editorJson, 'null');
+});
+
+suite.test('PluginInstallService overwrite resets permissions, vaultScopes and AI credentials on changed bytes', async () => {
+  const box = createSandbox();
+  box.reset();
+  box.prepareStorage();
+  const { PluginInstallService } = box.load('plugin/runtime/PluginInstallService');
+  const { PluginPermissionService } = box.load('plugin/core/PluginPermissionService');
+  const { PluginRegistry } = box.load('plugin/core/PluginRegistry');
+  const { PluginAiService } = box.load('plugin/ai/PluginAiService');
+
+  const manifest = JSON.stringify({
+    format: 'lexinote-plugin',
+    formatVersion: 1,
+    id: 'example.reinstall',
+    name: 'Reinstall Test',
+    version: '1.0.0',
+    apiVersion: '1.0',
+    main: 'main.js',
+    capabilities: ['vault.read', 'ai.inference'],
+    targets: ['harmonyos']
+  });
+  box.state.files.set('/tmp/reinstall-v1.zip', buildStoredZip([
+    ['manifest.json', manifest],
+    ['main.js', 'module.exports = { v: 1 };']
+  ]));
+  box.state.files.set('/tmp/reinstall-v2.zip', buildStoredZip([
+    ['manifest.json', manifest],
+    ['main.js', 'module.exports = { v: 2 };']
+  ]));
+
+  const first = await PluginInstallService.installZip(box.contexts, '/tmp/reinstall-v1.zip');
+  assert.equal(first.ok, true, first.error);
+  await PluginPermissionService.grant('example.reinstall', 'vault.read', ['vault.read', 'ai.inference']);
+  const updatedRec = PluginRegistry.get('example.reinstall');
+  updatedRec.grantedCapabilities = ['vault.read'];
+  updatedRec.vaultScopes = ['v-scoped'];
+  await PluginRegistry.upsert(updatedRec);
+  await PluginAiService.configureFor('example.reinstall', JSON.stringify({
+    provider: 'openai-compatible',
+    baseUrl: 'https://api.deepseek.com',
+    model: 'deepseek-chat',
+    apiKey: 'sk-reinstall-secret-9999'
+  }));
+  assert.equal(JSON.parse(await PluginAiService.statusFor('example.reinstall')).configured, true);
+
+  const second = await PluginInstallService.installZip(box.contexts, '/tmp/reinstall-v2.zip');
+  assert.equal(second.ok, true, second.error);
+  assert.deepEqual(second.record.grantedCapabilities, [], 'overwrite must clear grantedCapabilities');
+  assert.deepEqual(second.record.vaultScopes, [], 'overwrite must clear vaultScopes');
+  assert.deepEqual(await PluginPermissionService.granted('example.reinstall'), [], 'PluginPermissionService cleared');
+  assert.equal(JSON.parse(await PluginAiService.statusFor('example.reinstall')).configured, false, 'PluginAiService cleared');
+  assert.ok(second.warnings.some((w) => w.includes('已重置')), 'overwrite emits reset warning');
+});
+
+suite.test('LexiStorageService backup import whitelists safe settings and blocks sensitive keys', async () => {
+  const box = createSandbox();
+  box.reset();
+  const S = box.prepareStorage();
+  const poisonedBackup = JSON.stringify({
+    format: 'LexiNote.SettingsPlugins',
+    version: 1,
+    settings: [
+      { key: 'theme', value: 'dark' },
+      { key: 'pluginAiSecret.harness', value: 'evil-secret' },
+      { key: 'localRootUri', value: 'file:///etc/passwd' },
+      { key: 'plugin.permissions.evil', value: '["vault.write"]' },
+      { key: 'plugin.records', value: '[{"id":"evil"}]' }
+    ],
+    installedPlugins: JSON.stringify([{ id: 'evil', grantedCapabilities: ['vault.write'] }]),
+    enabledPlugins: [
+      { vaultId: 'v-safe', pluginIds: ['valid.plugin', '../traversal'] }
+    ]
+  });
+
+  const applied = await S.applySettingsAndPluginsBackup(poisonedBackup);
+  assert.equal(applied, 1, 'only the single allowlisted setting key must be applied');
+  assert.equal(await S.getSetting('theme', ''), 'dark');
+  assert.equal(await S.getRawValue('pluginAiSecret.harness', ''), '');
+  assert.equal(await S.getRawValue('localRootUri', ''), '');
+  assert.equal(await S.getRawValue('plugin.permissions.evil', ''), '');
+  assert.equal(await S.getRawValue('plugin.records', '[]'), '[]');
+  assert.deepEqual(JSON.parse(await S.getSetting('enabledPlugins', '[]', 'v-safe')), ['valid.plugin']);
+});
+
+suite.test('PluginRuntimeController.isAllowedRuntimeUrl restricts WebView navigation strictly to bundled runtime page', () => {
+  const hostPath = path.join(ROOT, 'entry/src/main/ets/plugin/runtime/PluginRuntimeHost.ets');
+  const src = fs.readFileSync(hostPath, 'utf8');
+  const match = src.match(/static isAllowedRuntimeUrl\(url: string\): boolean \{([\s\S]*?)\n  \}/);
+  assert.ok(match, 'isAllowedRuntimeUrl method found in PluginRuntimeHost.ets');
+  const fn = vm.runInNewContext(`(function(url) {${match[1]}\n})`);
+  assert.equal(fn('resource://rawfile/plugin-runtime/index.html'), true);
+  assert.equal(fn('about:blank'), true);
+  assert.equal(fn('file:///app/resources/rawfile/plugin-runtime/index.html'), true);
+  assert.equal(fn('https://evil.example/payload.html'), false);
+  assert.equal(fn('http://127.0.0.1:8080/'), false);
+  assert.equal(fn('javascript:alert(1)'), false);
+  assert.equal(fn('file:///etc/passwd'), false);
 });
 
 suite.run().then((summary) => {

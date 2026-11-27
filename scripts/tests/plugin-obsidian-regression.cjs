@@ -41,6 +41,7 @@ async function bootPlugin(options) {
   const handle = createRuntime({ contents: options.contents });
   const result = await handle.boot({
     kind: 'obsidian',
+    ...(typeof options.platform === 'string' ? { platform: options.platform } : {}),
     sourceCode: options.sourceCode,
     files: options.files || [],
     activeFile: options.activeFile,
@@ -464,6 +465,67 @@ suite.test('unsupported modules and classes raise explicit E_ codes, never silen
     // module.exports forms work exactly like CommonJS.
     assert.deepEqual(handle.modules.loader.executeBundle('exports.a = 1;', {}), { a: 1 });
     assert.equal(handle.modules.loader.executeBundle('module.exports = 42;', {}), 42);
+  } finally {
+    await handle.runtime.unload();
+  }
+});
+
+suite.test('addCommand checkCallback checks with checking=true before executing with checking=false', async () => {
+  const source = `${"const { Plugin } = require('obsidian');"}
+class CheckPlugin extends Plugin {
+  async onload() {
+    globalThis.__checkCallsAllow = [];
+    globalThis.__checkCallsDeny = [];
+    this.addCommand({
+      id: 'allow-cmd',
+      name: 'Allow Command',
+      checkCallback(checking) {
+        globalThis.__checkCallsAllow.push(checking);
+        return true;
+      }
+    });
+    this.addCommand({
+      id: 'deny-cmd',
+      name: 'Deny Command',
+      checkCallback(checking) {
+        globalThis.__checkCallsDeny.push(checking);
+        return false;
+      }
+    });
+  }
+}
+module.exports = new CheckPlugin();`;
+  const { handle } = await bootPlugin({ files: [makeFile('f1', 'a.md')], sourceCode: source });
+  try {
+    assert.equal(handle.runtime.runCommand('obsidian.hello:allow-cmd'), true);
+    assert.equal(handle.runtime.runCommand('obsidian.hello:deny-cmd'), true);
+    assert.deepEqual(globalThis.__checkCallsAllow, [true, false], 'checkCallback must receive true then false');
+    assert.deepEqual(globalThis.__checkCallsDeny, [true], 'checkCallback returning false must not run execution pass');
+  } finally {
+    await handle.runtime.unload();
+  }
+});
+
+suite.test('Platform reports macOS desktop flags when booted with platform=macos', async () => {
+  const { handle, api } = await bootPlugin({
+    platform: 'macos',
+    files: [makeFile('f1', 'a.md')],
+    sourceCode: pluginSource('')
+  });
+  try {
+    assert.deepEqual(api.Platform, {
+      isDesktopApp: true,
+      isMobile: false,
+      isAndroidApp: false,
+      isIosApp: false,
+      isMacOS: true,
+      isWin: false,
+      isLinux: false,
+      isPhone: false,
+      isTablet: false,
+      isDesktop: true,
+      isHarmonyOS: false
+    });
   } finally {
     await handle.runtime.unload();
   }

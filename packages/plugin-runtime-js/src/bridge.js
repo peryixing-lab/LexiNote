@@ -236,9 +236,26 @@ class PluginBridge {
       }
 
       try {
-        // The synchronous return value is an ack only. The result arrives later through
-        // receiveResponse(); ignoring the ack is intentional and documented.
-        bridge.request(JSON.stringify(request));
+        const ackRaw = bridge.request(JSON.stringify(request));
+        if (ackRaw !== undefined && ackRaw !== null && ackRaw !== '') {
+          let ack = ackRaw;
+          if (typeof ackRaw === 'string') {
+            try {
+              ack = JSON.parse(ackRaw);
+            } catch (_parseError) {
+              ack = null;
+            }
+          }
+          if (isPlainObject(ack) && (ack.accepted === false || ack.ack === false)) {
+            const code = typeof ack.code === 'string' && ack.code.length > 0
+              ? ack.code
+              : ERROR_CODES.RUNTIME_UNAVAILABLE;
+            const message = typeof ack.message === 'string' && ack.message.length > 0
+              ? ack.message
+              : '宿主拒绝了该插件请求';
+            this._settle(request.id, createError(code, message));
+          }
+        }
       } catch (error) {
         this._settle(request.id, createError(
           ERROR_CODES.RUNTIME_UNAVAILABLE,

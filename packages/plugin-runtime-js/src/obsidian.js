@@ -169,6 +169,7 @@ function createObsidianApi(options) {
   const localLogger = typeof settings.log === 'function' ? settings.log : function noopLog() {};
   const pluginId = typeof settings.pluginId === 'string' ? settings.pluginId : '';
   const vaultId = typeof settings.vaultId === 'string' ? settings.vaultId : '';
+  const platformName = typeof settings.platform === 'string' ? settings.platform : '';
   const manifest = isPlainObject(settings.manifest) ? settings.manifest : {};
   const notices = [];
 
@@ -1248,8 +1249,8 @@ function createObsidianApi(options) {
         };
       } else if (typeof command.checkCallback === 'function') {
         run = function runCheckCallback() {
-          if (command.checkCallback.call(self, false)) {
-            return command.checkCallback.call(self, true);
+          if (command.checkCallback.call(self, true)) {
+            return command.checkCallback.call(self, false);
           }
           return undefined;
         };
@@ -1354,20 +1355,83 @@ function createObsidianApi(options) {
     throw createError(ERROR_CODES.UNSUPPORTED_API, 'requestUrl 不可用：插件没有联网能力');
   }
 
-  const Platform = Object.freeze({
-    isDesktopApp: false,
-    isMobile: true,
-    isAndroidApp: false,
-    isIosApp: false,
-    isMacOS: false,
-    isWin: false,
-    isLinux: false,
-    isPhone: true,
-    isTablet: false,
-    isDesktop: false,
-    /** LexiNote extension (not part of the upstream Obsidian API). */
-    isHarmonyOS: true
-  });
+  function resolvePlatformFlags(explicitPlatform) {
+    let target = typeof explicitPlatform === 'string' ? explicitPlatform.trim().toLowerCase() : '';
+    if (!target && typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string') {
+      const ua = navigator.userAgent;
+      if (/Macintosh|Mac OS X/i.test(ua) && !/OpenHarmony|HarmonyOS|iPhone|iPad/i.test(ua)) {
+        target = 'macos';
+      } else if (/Windows NT|Win32|Win64/i.test(ua)) {
+        target = 'windows';
+      } else if (/Linux/i.test(ua) && !/Android|OpenHarmony|HarmonyOS/i.test(ua)) {
+        target = 'linux';
+      }
+    }
+    if (target === 'macos' || target === 'darwin' || target === 'mac') {
+      return Object.freeze({
+        isDesktopApp: true,
+        isMobile: false,
+        isAndroidApp: false,
+        isIosApp: false,
+        isMacOS: true,
+        isWin: false,
+        isLinux: false,
+        isPhone: false,
+        isTablet: false,
+        isDesktop: true,
+        /** LexiNote extension (not part of the upstream Obsidian API). */
+        isHarmonyOS: false
+      });
+    }
+    if (target === 'windows' || target === 'win32' || target === 'win') {
+      return Object.freeze({
+        isDesktopApp: true,
+        isMobile: false,
+        isAndroidApp: false,
+        isIosApp: false,
+        isMacOS: false,
+        isWin: true,
+        isLinux: false,
+        isPhone: false,
+        isTablet: false,
+        isDesktop: true,
+        /** LexiNote extension (not part of the upstream Obsidian API). */
+        isHarmonyOS: false
+      });
+    }
+    if (target === 'linux') {
+      return Object.freeze({
+        isDesktopApp: true,
+        isMobile: false,
+        isAndroidApp: false,
+        isIosApp: false,
+        isMacOS: false,
+        isWin: false,
+        isLinux: true,
+        isPhone: false,
+        isTablet: false,
+        isDesktop: true,
+        /** LexiNote extension (not part of the upstream Obsidian API). */
+        isHarmonyOS: false
+      });
+    }
+    return Object.freeze({
+      isDesktopApp: false,
+      isMobile: true,
+      isAndroidApp: false,
+      isIosApp: false,
+      isMacOS: false,
+      isWin: false,
+      isLinux: false,
+      isPhone: true,
+      isTablet: false,
+      isDesktop: false,
+      /** LexiNote extension (not part of the upstream Obsidian API). */
+      isHarmonyOS: true
+    });
+  }
+
+  const Platform = resolvePlatformFlags(platformName);
 
   // ---------------------------------------------------------------------------
   // Wiring

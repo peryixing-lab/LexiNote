@@ -69,6 +69,7 @@ export interface EditorSnapshot {
   dirty: boolean;
   readOnly: boolean;
   focused: boolean;
+  selection?: { from: number; to: number };
 }
 
 export interface WorkspaceSnapshot {
@@ -151,6 +152,90 @@ export interface SdkEventSubscription extends Disposable {
   ready?: Promise<boolean>;
 }
 
+export interface HostCommandInfo {
+  id: string;
+  title: string;
+  hint?: string;
+  group?: string;
+}
+
+export interface MindMapNode {
+  id: string;
+  parentId: string;
+  text: string;
+  note?: string;
+  colorTag?: string;
+  order?: number;
+  collapsed?: boolean;
+  noteRefId?: string;
+  noteRefTitle?: string;
+  children?: MindMapNode[];
+}
+
+export interface MindMapDoc {
+  id: string;
+  vaultId: string;
+  title: string;
+  layoutKind: 'right' | 'balanced' | 'org' | string;
+  rootNodeId: string;
+  nodes: MindMapNode[];
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface CanvasCard {
+  id: string;
+  title: string;
+  content: string;
+  x?: number;
+  y?: number;
+  colorTag?: string;
+  noteRefId?: string;
+  noteRefTitle?: string;
+}
+
+export interface CanvasEdge {
+  id?: string;
+  fromId: string;
+  toId: string;
+  label?: string;
+}
+
+export interface CanvasBoard {
+  id: string;
+  vaultId: string;
+  title: string;
+  cards: CanvasCard[];
+  edges: CanvasEdge[];
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface AppSettingsSnapshot {
+  theme: 'light' | 'dark' | 'system' | string;
+  language: string;
+  defaultTier: 'simple' | 'study' | 'pro' | string;
+  vaultViewMode?: string;
+  graphShowTags?: boolean;
+  workspaceOpenMode?: string;
+  appearance: { accent: string; fontSize: number; quickZoom: boolean };
+  editor: {
+    defaultView: 'edit' | 'preview' | string;
+    defaultMode: 'live' | 'source' | string;
+    showTitle: boolean;
+    limitWidth: boolean;
+    viewStatus: boolean;
+    spellcheck: boolean;
+  };
+  interface: {
+    tabHeaders: boolean;
+    showRibbon: boolean;
+    zoom: number;
+    sidebarWidth: number;
+    rightSidebarWidth: number;
+  };
+}
+
 export interface NoticeOptions {
   title?: string;
   body?: string;
@@ -192,6 +277,29 @@ export interface PluginContext {
   };
   readonly commands: {
     register(command: CommandDefinition): SdkCommand;
+    unregister?(id: string): null;
+    listHost(): Promise<HostCommandInfo[]>;
+    executeHost(idOrOptions: string | { id: string; title?: string }, title?: string): Promise<{ ok: boolean; id: string; title?: string }>;
+  };
+  readonly mindmap: {
+    list(): Promise<MindMapDoc[]>;
+    get(query: string | { id?: string; title?: string }): Promise<MindMapDoc | null>;
+    create(options: { title?: string; layoutKind?: string; fromNoteId?: string; markdown?: string; nodes?: MindMapNode[]; open?: boolean }): Promise<MindMapDoc>;
+    update(options: { id: string; title?: string; layoutKind?: string; markdown?: string; nodes?: MindMapNode[]; open?: boolean }): Promise<MindMapDoc>;
+    delete(idOrDoc: string | { id: string }): Promise<boolean>;
+    open(idOrDoc: string | { id: string }): Promise<boolean>;
+  };
+  readonly canvas: {
+    list(): Promise<CanvasBoard[]>;
+    get(query: string | { id?: string; title?: string }): Promise<CanvasBoard | null>;
+    create(options: { title?: string; cards?: CanvasCard[]; edges?: CanvasEdge[]; open?: boolean }): Promise<CanvasBoard>;
+    update(options: { id: string; title?: string; cards?: CanvasCard[]; edges?: CanvasEdge[]; open?: boolean }): Promise<CanvasBoard>;
+    delete(idOrBoard: string | { id: string }): Promise<boolean>;
+    open(idOrBoard: string | { id: string }): Promise<boolean>;
+  };
+  readonly appSettings: {
+    get(): Promise<AppSettingsSnapshot>;
+    set(patch: Record<string, unknown>): Promise<AppSettingsSnapshot>;
   };
   readonly events: {
     on(type: CoreEventName | string, handler: (payload: CoreEventPayload) => void | Promise<void>): SdkEventSubscription;

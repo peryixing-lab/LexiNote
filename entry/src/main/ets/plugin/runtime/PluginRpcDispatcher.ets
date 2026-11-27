@@ -16,7 +16,7 @@ import { LexiInterfaceSettings } from '../../core/LexiInterfaceSettings';
 import { LexiI18n } from '../../core/LexiI18n';
 import { LEXI_COMMANDS, LexiCommand } from '../../core/LexiCommands';
 import { LexiWorkspacePreferences } from '../../core/LexiWorkspacePreferences';
-import { PluginCoreEvent, PluginEventType, PluginFileRef } from '../model/PluginModels';
+import { PluginCapability, PluginCoreEvent, PluginEventType, PluginFileRef, PluginWorkspaceSnapshot } from '../model/PluginModels';
 import { PluginErrorCode, PluginErrors } from '../model/PluginErrors';
 import {
   PluginCanvasParams,
@@ -91,6 +91,17 @@ export class PluginRpcDispatcher {
       throw PluginErrors.raise(PluginErrorCode.RUNTIME_UNAVAILABLE, '插件宿主尚未初始化');
     }
     return PluginRpcDispatcher.context;
+  }
+
+  private static isVaultAllowed(session: PluginSession, vaultId: string): boolean {
+    if (vaultId.length === 0) { return session.vaultScopes.length === 0; }
+    return session.vaultScopes.length === 0 || session.vaultScopes.includes(vaultId);
+  }
+
+  private static requireVaultScope(session: PluginSession, vaultId: string): void {
+    if (vaultId.length > 0 && session.vaultScopes.length > 0 && !session.vaultScopes.includes(vaultId)) {
+      throw PluginErrors.raise(PluginErrorCode.VAULT_FORBIDDEN, '该知识库不在插件授权范围内');
+    }
   }
 
   /** Resolves the vault for this call and enforces the plugin's scope. */
@@ -249,10 +260,18 @@ export class PluginRpcDispatcher {
 
   private static async dispatchEditor(session: PluginSession, request: PluginRpcRequest): Promise<string> {
     if (request.method === PluginRpcMethod.EDITOR_ACTIVE) {
-      return PluginRpcDispatcher.editorJson(LexiEditorBridge.active());
+      const active = LexiEditorBridge.active();
+      if (!active) { return 'null'; }
+      const editorVault = active.vaultId.length > 0 ? active.vaultId : session.vaultId;
+      if (!PluginRpcDispatcher.isVaultAllowed(session, editorVault)) { return 'null'; }
+      return PluginRpcDispatcher.editorJson(active);
     }
     const params = PluginEditorWriteParams.from(request.params);
     const handle = PluginRpcDispatcher.requireActiveEditor();
+    const editorVault = handle.vaultId.length > 0 ? handle.vaultId : session.vaultId;
+    if (editorVault.length > 0) {
+      PluginRpcDispatcher.requireVaultScope(session, editorVault);
+    }
     if (request.method === PluginRpcMethod.EDITOR_REPLACE_ALL) {
       if (params.expectedVersion > 0 && params.expectedVersion !== handle.getRevision()) {
         throw PluginErrors.raise(PluginErrorCode.CONFLICT, '编辑器内容已变化，请重新读取');
@@ -278,18 +297,28 @@ export class PluginRpcDispatcher {
 
   private static async dispatchWorkspace(session: PluginSession, request: PluginRpcRequest): Promise<string> {
     if (request.method === PluginRpcMethod.WORKSPACE_SNAPSHOT) {
-      return JSON.stringify(LexiWorkspaceBridge.current());
+      const snapshot = LexiWorkspaceBridge.current();
+      if (snapshot.vaultId.length > 0 && !PluginRpcDispatcher.isVaultAllowed(session, snapshot.vaultId)) {
+        const redacted = new PluginWorkspaceSnapshot();
+        redacted.windowId = snapshot.windowId;
+        return JSON.stringify(redacted);
+      }
+      return JSON.stringify(snapshot);
     }
     if (request.method === PluginRpcMethod.WORKSPACE_ACTIVE_FILE) {
       const handle = LexiEditorBridge.active();
       if (handle && handle.noteId) {
-        const ref = await LexiVaultAdapter.getById(handle.vaultId, handle.noteId);
+        const targetVault = handle.vaultId.length > 0 ? handle.vaultId : session.vaultId;
+        if (!PluginRpcDispatcher.isVaultAllowed(session, targetVault)) { return 'null'; }
+        const ref = await LexiVaultAdapter.getById(targetVault, handle.noteId);
         return PluginRpcDispatcher.fileRefJson(ref);
       }
       const vaultId = session.vaultId;
       const snapshot = LexiWorkspaceBridge.current();
-      if (vaultId && snapshot.activeFileId) {
-        const ref = await LexiVaultAdapter.getById(vaultId, snapshot.activeFileId);
+      const targetVault = snapshot.vaultId.length > 0 ? snapshot.vaultId : vaultId;
+      if (targetVault && snapshot.activeFileId) {
+        if (!PluginRpcDispatcher.isVaultAllowed(session, targetVault)) { return 'null'; }
+        const ref = await LexiVaultAdapter.getById(targetVault, snapshot.activeFileId);
         return PluginRpcDispatcher.fileRefJson(ref);
       }
       return 'null';
@@ -329,6 +358,23 @@ export class PluginRpcDispatcher {
       }
       const found = LEXI_COMMANDS.find((c: LexiCommand): boolean => c.id === cmdId || c.title === cmdId);
       const targetId = found ? found.id : cmdId;
+      const mutatingCmds: string[] = ['daily', 'new', 'quick', 'study', 'map', 'convert', 'canvas'];
+      if (mutatingCmds.includes(targetId)) {
+        if (!session.capabilities.includes(PluginCapability.VAULT_WRITE)) {
+          throw PluginErrors.raise(PluginErrorCode.PERMISSION_DENIED, `插件未获得能力 ${PluginCapability.VAULT_WRITE}`);
+        }
+        await PluginPermissionService.require(session.pluginId, PluginCapability.VAULT_WRITE);
+      }
+      if (targetId === 'convert') {
+        if (!session.capabilities.includes(PluginCapability.VAULT_READ)) {
+          throw PluginErrors.raise(PluginErrorCode.PERMISSION_DENIED, `插件未获得能力 ${PluginCapability.VAULT_READ}`);
+        }
+        await PluginPermissionService.require(session.pluginId, PluginCapability.VAULT_READ);
+        if (!session.capabilities.includes(PluginCapability.EDITOR_READ)) {
+          throw PluginErrors.raise(PluginErrorCode.PERMISSION_DENIED, `插件未获得能力 ${PluginCapability.EDITOR_READ}`);
+        }
+        await PluginPermissionService.require(session.pluginId, PluginCapability.EDITOR_READ);
+      }
       const handledByUi = await session.ui.executeHostCommand(targetId);
       if (!handledByUi) {
         await PluginRpcDispatcher.executeFallbackHostCommand(session, targetId, params.title);
@@ -431,9 +477,11 @@ export class PluginRpcDispatcher {
       doc.layoutKind = 'right';
       doc.rootNodeId = 'root';
       const activeHandle = LexiEditorBridge.active();
-      if (cmdId === 'convert' && activeHandle && activeHandle.noteId) {
+      const handleVault = activeHandle ? (activeHandle.vaultId.length > 0 ? activeHandle.vaultId : vaultId) : '';
+      if (cmdId === 'convert' && activeHandle && activeHandle.noteId &&
+        PluginRpcDispatcher.isVaultAllowed(session, handleVault) && handleVault === vaultId) {
         const srcNote = await LexiStorageService.getNoteById(activeHandle.noteId);
-        if (srcNote) {
+        if (srcNote && srcNote.vaultId === vaultId) {
           doc.title = `${MarkdownEngine.displayTitle(srcNote)} · 导图`;
           doc.nodes = MarkdownEngine.markdownToMindMapNodes(MarkdownEngine.displayTitle(srcNote), srcNote.content, srcNote.id);
         }
@@ -514,7 +562,7 @@ export class PluginRpcDispatcher {
         });
       return JSON.stringify({ subscriptionId: subscriptionId });
     }
-    PluginEventBus.unsubscribe(params.subscriptionId);
+    PluginEventBus.unsubscribeForPlugin(session.pluginId, params.subscriptionId);
     return 'null';
   }
 
@@ -732,6 +780,10 @@ export class PluginRpcDispatcher {
       if (params.nodes.length > 0) {
         doc.nodes = PluginRpcDispatcher.parseMindMapNodes(params.nodes, doc.title);
       } else if (params.fromNoteId.trim().length > 0) {
+        if (!session.capabilities.includes(PluginCapability.VAULT_READ)) {
+          throw PluginErrors.raise(PluginErrorCode.PERMISSION_DENIED, `插件未获得能力 ${PluginCapability.VAULT_READ}`);
+        }
+        await PluginPermissionService.require(session.pluginId, PluginCapability.VAULT_READ);
         const srcNote = await LexiStorageService.getNoteById(params.fromNoteId.trim());
         if (!srcNote || srcNote.vaultId !== vaultId || srcNote.trashedAt > 0) {
           throw PluginErrors.raise(PluginErrorCode.NOT_FOUND, '来源笔记不存在');

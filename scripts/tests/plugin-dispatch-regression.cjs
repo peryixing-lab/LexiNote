@@ -4,11 +4,15 @@ const { createSandbox } = require('./lib/plugin-sandbox.cjs');
 
 const box = createSandbox();
 box.reset();
-const { NoteItem } = box.load('core/LexiModels');
+const { NoteItem, PluginWorkspaceSnapshot } = box.load('core/LexiModels').NoteItem
+  ? { NoteItem: box.load('core/LexiModels').NoteItem, PluginWorkspaceSnapshot: box.load('plugin/model/PluginModels').PluginWorkspaceSnapshot }
+  : {};
 const { PluginCapability } = box.load('plugin/model/PluginModels');
 const { PluginRpcMethod, PluginRpcRequest } = box.load('plugin/model/PluginContracts');
 const { LexiPathRegistry } = box.load('plugin/adapters/LexiPathRegistry');
 const { LexiEditorBridge, PluginEditorHandle } = box.load('plugin/adapters/LexiEditorBridge');
+const { LexiWorkspaceBridge } = box.load('plugin/adapters/LexiWorkspaceBridge');
+const { PluginEventBus } = box.load('plugin/core/PluginEventBus');
 const { PluginRpcDispatcher, PluginSession } = box.load('plugin/runtime/PluginRpcDispatcher');
 const { PluginPermissionService } = box.load('plugin/core/PluginPermissionService');
 const { PluginCommandRegistry } = box.load('plugin/core/PluginCommandRegistry');
@@ -139,6 +143,7 @@ function session(capabilities) {
     request('r14', PluginRpcMethod.METADATA_GET, { vaultId: vaultA.id, fileId: 'dispatch-note' })));
   eq(meta.fileId, 'dispatch-note', 'metadata file id');
   eq(meta.path, '调度笔记.md', 'metadata uses the logical path');
+  eq(meta.rawContent, '', 'metadata never leaks full note rawContent');
   ok(meta.supportedFields.includes('headings'), 'supported fields present');
   ok(meta.unsupportedFields.length > 0, 'unsupported fields are named');
   console.log('PASS metadata exposes the verified subset and names what is unsupported');
@@ -209,6 +214,74 @@ function session(capabilities) {
   eq(updatedSettings.editor.limitWidth, false, 'editorLimitWidth setting updated');
   ok(refreshedCount >= 3, 'workspace refresh triggered after mutations');
   console.log('PASS MindMap, Canvas, and Settings RPCs execute and sync with host UI');
+
+  // 12. Batch 2 RPC security boundaries (events.off ownership, editor/workspace vaultScopes, fromNoteId/host-command escalation, listHost/settings.get gate)
+  const foreignSubId = PluginEventBus.subscribe('other.plugin', 'vault.created', () => {});
+  await rejects(PluginRpcDispatcher.dispatch(session([]),
+    request('b1', PluginRpcMethod.EVENTS_OFF, { subscriptionId: foreignSubId })),
+  'E_PERMISSION_DENIED', 'events.off cannot unsubscribe another plugin');
+  eq(PluginEventBus.countForPlugin('other.plugin'), 1, 'foreign subscription remains intact');
+  PluginEventBus.unsubscribe(foreignSubId);
+
+  await PluginPermissionService.grant('example.test', PluginCapability.EDITOR_READ, [PluginCapability.EDITOR_READ]);
+  await PluginPermissionService.grant('example.test', PluginCapability.EDITOR_WRITE, [PluginCapability.EDITOR_WRITE]);
+  await PluginPermissionService.grant('example.test', PluginCapability.WORKSPACE_VIEWS, [PluginCapability.WORKSPACE_VIEWS]);
+  const foreignHandle = new PluginEditorHandle();
+  foreignHandle.editorId = 'b-ed'; foreignHandle.noteId = 'b-note'; foreignHandle.vaultId = vaultB.id;
+  foreignHandle.getContent = () => 'secret-in-B'; foreignHandle.getBaseContent = () => 'secret-in-B';
+  foreignHandle.isVisible = () => true; foreignHandle.isFocused = () => true;
+  foreignHandle.getSelection = () => ({ from: 0, to: 0 });
+  foreignHandle.replaceRange = () => true; foreignHandle.flush = async () => {};
+  LexiEditorBridge.register(foreignHandle);
+  const wsSnapB = new PluginWorkspaceSnapshot();
+  wsSnapB.windowId = 'main'; wsSnapB.vaultId = vaultB.id; wsSnapB.activeFileId = 'b-note'; wsSnapB.openFileIds = ['b-note'];
+  LexiWorkspaceBridge.publish(wsSnapB);
+
+  const scopedSession = session([
+    PluginCapability.VAULT_READ, PluginCapability.EDITOR_READ,
+    PluginCapability.EDITOR_WRITE, PluginCapability.WORKSPACE_VIEWS
+  ]);
+  scopedSession.vaultId = vaultA.id;
+  scopedSession.vaultScopes = [vaultA.id];
+
+  eq(JSON.parse(await PluginRpcDispatcher.dispatch(scopedSession, request('b2', PluginRpcMethod.EDITOR_ACTIVE))),
+    null, 'editor.active returns null when active editor is outside vaultScopes');
+  await rejects(PluginRpcDispatcher.dispatch(scopedSession,
+    request('b3', PluginRpcMethod.EDITOR_REPLACE_ALL, { text: 'pwn' })),
+  'E_VAULT_FORBIDDEN', 'editor.replaceAll blocked outside vaultScopes');
+  const redactedSnap = JSON.parse(await PluginRpcDispatcher.dispatch(scopedSession,
+    request('b4', PluginRpcMethod.WORKSPACE_SNAPSHOT)));
+  eq(redactedSnap.vaultId, '', 'workspace.snapshot redacts out-of-scope vaultId');
+  eq(redactedSnap.activeFileId, '', 'workspace.snapshot redacts out-of-scope activeFileId');
+  eq(JSON.parse(await PluginRpcDispatcher.dispatch(scopedSession, request('b5', PluginRpcMethod.WORKSPACE_ACTIVE_FILE))),
+    null, 'workspace.activeFile returns null outside vaultScopes');
+  LexiEditorBridge.reset();
+
+  // mindmap.create with fromNoteId requires vault.read
+  const writeOnlySession = session([PluginCapability.VAULT_WRITE]);
+  writeOnlySession.vaultId = vaultA.id;
+  await rejects(PluginRpcDispatcher.dispatch(writeOnlySession,
+    request('b6', PluginRpcMethod.MINDMAP_CREATE, { vaultId: vaultA.id, fromNoteId: 'dispatch-note' })),
+  'E_PERMISSION_DENIED', 'mindmap.create(fromNoteId) requires vault.read');
+
+  // commands.executeHost mutating commands require vault.write (+ editor.read for convert)
+  const cmdOnlySession = session([PluginCapability.UI_COMMANDS]);
+  cmdOnlySession.vaultId = vaultA.id;
+  await rejects(PluginRpcDispatcher.dispatch(cmdOnlySession,
+    request('b7', PluginRpcMethod.COMMANDS_EXECUTE_HOST, { id: 'new' })),
+  'E_PERMISSION_DENIED', 'host command new requires vault.write');
+  const noEditorReadSession = session([PluginCapability.UI_COMMANDS, PluginCapability.VAULT_WRITE, PluginCapability.VAULT_READ]);
+  noEditorReadSession.vaultId = vaultA.id;
+  await rejects(PluginRpcDispatcher.dispatch(noEditorReadSession,
+    request('b8', PluginRpcMethod.COMMANDS_EXECUTE_HOST, { id: 'convert' })),
+  'E_PERMISSION_DENIED', 'host command convert requires editor.read');
+
+  // commands.listHost & settings.get require ui.commands
+  await rejects(PluginRpcDispatcher.dispatch(empty, request('b9', PluginRpcMethod.COMMANDS_LIST_HOST)),
+    'E_PERMISSION_DENIED', 'commands.listHost requires ui.commands');
+  await rejects(PluginRpcDispatcher.dispatch(empty, request('b10', PluginRpcMethod.SETTINGS_GET)),
+    'E_PERMISSION_DENIED', 'settings.get requires ui.commands');
+  console.log('PASS Batch 2 RPC ownership, vaultScopes, and escalation gates enforced');
 
   console.log(`\nplugin-dispatch-regression: ${assertions} assertions passed`);
 })().catch((error) => { console.error(error); process.exit(1); });

@@ -169,7 +169,8 @@ export class LexiFrontmatter {
     note.content = raw;
     const parsed = LexiFrontmatter.parse(raw);
     if (parsed.hasFrontmatter) {
-      if (parsed.id) { note.id = parsed.id; }
+      // Never overwrite note.id from frontmatter YAML: note.id is an immutable primary key
+      // and sandbox filename; folder import already handles validated initial ID assignment.
       if (parsed.title) { note.title = parsed.title; }
       if (parsed.notebook) { note.notebook = parsed.notebook; }
       if (parsed.noteType === 'quick' || parsed.noteType === 'study' || parsed.noteType === 'markdown') {

@@ -147,7 +147,8 @@ export class PluginRpcMethod {
     if (method === PluginRpcMethod.EDITOR_ACTIVE) { return 'editor.read'; }
     if (method === PluginRpcMethod.EDITOR_REPLACE_SELECTION || method === PluginRpcMethod.EDITOR_REPLACE_ALL) { return 'editor.write'; }
     if (method === PluginRpcMethod.COMMANDS_REGISTER || method === PluginRpcMethod.COMMANDS_UNREGISTER ||
-      method === PluginRpcMethod.COMMANDS_EXECUTE_HOST || method === PluginRpcMethod.SETTINGS_SET) { return 'ui.commands'; }
+      method === PluginRpcMethod.COMMANDS_LIST_HOST || method === PluginRpcMethod.COMMANDS_EXECUTE_HOST ||
+      method === PluginRpcMethod.SETTINGS_GET || method === PluginRpcMethod.SETTINGS_SET) { return 'ui.commands'; }
     if (method === PluginRpcMethod.UI_NOTICE) { return 'ui.notice'; }
     if (method === PluginRpcMethod.UI_CONFIRM) { return 'ui.modal'; }
     if (method.startsWith('ai.')) { return 'ai.inference'; }

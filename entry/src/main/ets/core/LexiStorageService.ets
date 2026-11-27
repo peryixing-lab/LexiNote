@@ -27,6 +27,7 @@ import { LexiTemplateItem, LexiTemplateLibrary, LexiTemplateLibraryState } from 
 import { LexiFormService } from './LexiFormService';
 import { LexiStorageLock } from './LexiStorageLock';
 import { LexiWorkspacePreferences } from './LexiWorkspacePreferences';
+import { LexiZipPolicy } from './LexiZipPolicy';
 import {
   LexiDraftWalEntry,
   LexiHistoryNoteEntry,
@@ -37,6 +38,17 @@ import {
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const STORAGE_ACCESS_PROMPT_STATE: string = 'storageAccessPrompt:v1';
+
+class LexiPluginCatalogBackupEntry {
+  id: string = '';
+  name: string = '';
+  version: string = '';
+  kind: string = '';
+}
+
+class CopyTreeProgress {
+  bytes: number = 0;
+}
 
 class LexiSettingBackupEntry {
   key: string = '';
@@ -1928,7 +1940,8 @@ export class LexiStorageService {
       note.tags = []; note.properties = [];
     }
     if (previous && previous.title.trim() !== note.title.trim()) { all = await LexiStorageService.getNotes(); }
-    if (!note.id) {
+    if (!note.id || /[\/\\\0]/.test(note.id) || note.id === '.' || note.id === '..' ||
+      note.id.includes('..') || note.id.length > 128) {
       note.id = util.generateRandomUUID(true);
     }
     if (!note.vaultId) {
@@ -2621,20 +2634,73 @@ export class LexiStorageService {
     return LexiStorageService.saveViaDocumentPicker(context, fileName, merged);
   }
 
+  private static readonly BACKUP_SAFE_SETTING_KEYS: string[] = [
+    'theme', 'appearanceThemeColors', 'appearanceAccent', 'appearanceFontSize',
+    'appearanceQuickZoom', 'appearanceSnippets', 'language', 'defaultTier',
+    'vaultViewMode', 'graphShowTags', 'workspaceOpenMode', 'editorDefaultView',
+    'editorDefaultMode', 'editorShowTitle', 'editorLimitWidth', 'editorViewStatus',
+    'editorSpellcheck', 'interfaceTabHeaders', 'interfaceRibbon', 'interfaceHiddenCommands',
+    'interfaceZoom', 'interfaceSidebarWidth', 'interfaceRightSidebarWidth',
+    'hotkeyOverrides', 'historyMaxAgeDays', 'historyMaxBytesPerNoteMb',
+    'historyMaxCountPerNote', 'historyMaxTotalBytesMb'
+  ];
+
+  private static sanitizeInstalledCatalog(raw: string): string {
+    try {
+      const parsed = JSON.parse(raw) as LexiPluginCatalogBackupEntry[];
+      if (!Array.isArray(parsed)) { return '[]'; }
+      const catalog: LexiPluginCatalogBackupEntry[] = [];
+      for (const item of parsed) {
+        if (!item || typeof item.id !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(item.id)) { continue; }
+        const entry = new LexiPluginCatalogBackupEntry();
+        entry.id = item.id;
+        entry.name = typeof item.name === 'string' ? item.name : item.id;
+        entry.version = typeof item.version === 'string' ? item.version : '';
+        entry.kind = typeof item.kind === 'string' ? item.kind : 'lexinote';
+        catalog.push(entry);
+      }
+      return JSON.stringify(catalog);
+    } catch {
+      return '[]';
+    }
+  }
+
+  static async applySettingsAndPluginsBackup(content: string): Promise<number> {
+    const parsed = JSON.parse(content) as LexiSettingsPluginsBackup;
+    if (!parsed || parsed.format !== 'LexiNote.SettingsPlugins') {
+      throw new Error('不是有效的知萤设置与插件备份文件');
+    }
+    let appliedSettings = 0;
+    const entries = Array.isArray(parsed.settings) ? parsed.settings : [];
+    for (const entry of entries) {
+      if (!entry || typeof entry.key !== 'string' || typeof entry.value !== 'string') { continue; }
+      if (!LexiStorageService.BACKUP_SAFE_SETTING_KEYS.includes(entry.key)) { continue; }
+      await LexiStorageService.setSetting(entry.key, entry.value);
+      appliedSettings++;
+    }
+    // Note: never import raw `plugin.records` from untrusted backup JSON because it could forge
+    // `grantedCapabilities`, `vaultScopes`, or local `directory` paths.
+    const vaultEntries = Array.isArray(parsed.enabledPlugins) ? parsed.enabledPlugins : [];
+    for (const item of vaultEntries) {
+      if (!item || typeof item.vaultId !== 'string' || item.vaultId.trim().length === 0 || !Array.isArray(item.pluginIds)) {
+        continue;
+      }
+      const cleanIds = item.pluginIds.filter((id: string): boolean =>
+        typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(id));
+      await LexiStorageService.setSetting('enabledPlugins', JSON.stringify(cleanIds), item.vaultId);
+    }
+    return appliedSettings;
+  }
+
   static async exportSettingsAndPlugins(context: common.Context): Promise<string> {
     const payload = new LexiSettingsPluginsBackup();
     payload.exportedAt = Date.now();
-    const settingKeys: string[] = [
-      'theme', 'themeColors', 'language', 'defaultTier', 'vaultViewMode', 'graphShowTags',
-      'workspaceOpenMode', 'editorDefaultView', 'editorDefaultMode', 'editorShowTitle',
-      'editorLimitWidth', 'editorViewStatus', 'noteFontSize', 'quickZoom', 'cssSnippets',
-      'tabHeaders', 'showRibbon', 'hiddenRibbonCommands', 'interfaceZoom', 'hotkeyOverrides'
-    ];
-    for (const key of settingKeys) {
+    for (const key of LexiStorageService.BACKUP_SAFE_SETTING_KEYS) {
       const value = await LexiStorageService.getSetting(key, '');
       if (value.length > 0) { payload.settings.push(new LexiSettingBackupEntry(key, value)); }
     }
-    payload.installedPlugins = await LexiStorageService.getRawValue('plugins:installed:v1', '[]');
+    const rawCatalog = await LexiStorageService.getRawValue('plugin.records', '[]');
+    payload.installedPlugins = LexiStorageService.sanitizeInstalledCatalog(rawCatalog);
     const vaults = await LexiStorageService.getVaults(true);
     for (const vault of vaults) {
       payload.enabledPlugins.push(new LexiVaultPluginBackupEntry(vault.id, await LexiStorageService.getEnabledPlugins(vault.id)));
@@ -2661,30 +2727,7 @@ export class LexiStorageService {
     } finally {
       await fs.close(srcFile);
     }
-    const parsed = JSON.parse(content) as LexiSettingsPluginsBackup;
-    if (!parsed || parsed.format !== 'LexiNote.SettingsPlugins') {
-      throw new Error('不是有效的知萤设置与插件备份文件');
-    }
-    let appliedSettings = 0;
-    const entries = Array.isArray(parsed.settings) ? parsed.settings : [];
-    for (const entry of entries) {
-      if (entry && typeof entry.key === 'string' && typeof entry.value === 'string') {
-        await LexiStorageService.setSetting(entry.key, entry.value);
-        appliedSettings++;
-      }
-    }
-    if (typeof parsed.installedPlugins === 'string' && parsed.installedPlugins.length > 0) {
-      const existingRaw = await LexiStorageService.getRawValue('plugins:installed:v1', '[]');
-      if (existingRaw === '[]') {
-        await LexiStorageService.setRawValue('plugins:installed:v1', parsed.installedPlugins);
-      }
-    }
-    const vaultEntries = Array.isArray(parsed.enabledPlugins) ? parsed.enabledPlugins : [];
-    for (const item of vaultEntries) {
-      if (item && typeof item.vaultId === 'string' && Array.isArray(item.pluginIds)) {
-        await LexiStorageService.setSetting('enabledPlugins', JSON.stringify(item.pluginIds), item.vaultId);
-      }
-    }
+    const appliedSettings = await LexiStorageService.applySettingsAndPluginsBackup(content);
     if (LexiStorageService.appContext) {
       await LexiStorageService.refreshSettings(LexiStorageService.appContext);
     }
@@ -2780,11 +2823,20 @@ export class LexiStorageService {
     }
   }
 
-  private static copyExtractedTree(srcDir: string, root: string, destDir: string): number {
+  private static copyExtractedTree(
+    srcDir: string,
+    root: string,
+    destDir: string,
+    progress: CopyTreeProgress = new CopyTreeProgress()
+  ): number {
+    const maxBytes = 128 * 1024 * 1024;
     let count = 0;
     const entries = fs.listFileSync(srcDir, { recursion: false });
     for (const name of entries) {
       if (name === '__MACOSX' || name === '.DS_Store' || name.startsWith('._')) { continue; }
+      if (name === '.' || name === '..' || name.includes('/') || name.includes('\\')) {
+        throw new Error('压缩包包含非法文件名，已拒绝写入');
+      }
       const srcPath = `${srcDir}/${name}`;
       const stat = fs.lstatSync(srcPath);
       if (stat.isSymbolicLink()) { continue; }
@@ -2792,8 +2844,10 @@ export class LexiStorageService {
       if (!LexiFolderPolicy.within(root, targetPath)) { throw new Error('压缩包包含越界路径，已拒绝写入'); }
       if (stat.isDirectory()) {
         if (!fs.accessSync(targetPath)) { fs.mkdirSync(targetPath, true); }
-        count += LexiStorageService.copyExtractedTree(srcPath, root, targetPath);
+        count += LexiStorageService.copyExtractedTree(srcPath, root, targetPath, progress);
       } else if (stat.isFile()) {
+        progress.bytes += stat.size;
+        if (progress.bytes > maxBytes) { throw new Error('压缩包解压后体积超过 128 MB 上限'); }
         const srcFile = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
         const buf = new ArrayBuffer(stat.size);
         try { fs.readSync(srcFile.fd, buf); }
@@ -2832,6 +2886,10 @@ export class LexiStorageService {
         if (stat.size > 128 * 1024 * 1024) { throw new Error('压缩包大小不能超过 128 MB'); }
         const buf = new ArrayBuffer(stat.size);
         await fs.read(srcFile.fd, buf);
+        const zipScan = LexiZipPolicy.scanWorkspaceZip(new Uint8Array(buf), 128 * 1024 * 1024, 5000);
+        if (!zipScan.ok) {
+          throw new Error(`工作区压缩包安全校验失败：${zipScan.problems.slice(0, 3).join('；')}`);
+        }
         const dst = fs.openSync(localZip, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
         try { fs.writeSync(dst.fd, buf); }
         finally { fs.closeSync(dst); }

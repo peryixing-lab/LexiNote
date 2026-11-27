@@ -1,4 +1,5 @@
 import { PluginLimits } from '../model/PluginModels';
+import { LexiZipEntry, LexiZipPolicy, LexiZipScan } from '../../core/LexiZipPolicy';
 
 export class PluginZipEntry {
   name: string = '';
@@ -43,78 +44,44 @@ export class PluginZip {
     return base.startsWith('._');
   }
 
-  private static readonly EOCD_SIGNATURE: number = 0x06054b50;
-  private static readonly CENTRAL_SIGNATURE: number = 0x02014b50;
-  private static readonly MAX_COMMENT: number = 65535;
-
   static scan(bytes: Uint8Array): PluginZipScan {
+    return PluginZip.scanArchive(bytes, PluginLimits.MAX_ZIP_BYTES, PluginLimits.MAX_ZIP_ENTRIES, true);
+  }
+
+  static scanWorkspaceZip(
+    bytes: Uint8Array,
+    maxBytes: number = 128 * 1024 * 1024,
+    maxEntries: number = 5000
+  ): PluginZipScan {
+    return PluginZip.scanArchive(bytes, maxBytes, maxEntries, false);
+  }
+
+  static scanArchive(
+    bytes: Uint8Array,
+    maxBytes: number,
+    maxEntries: number,
+    requireManifest: boolean
+  ): PluginZipScan {
+    const maxPathLength = requireManifest ? PluginLimits.MAX_PATH_LENGTH : 512;
+    const raw: LexiZipScan = LexiZipPolicy.scanRaw(bytes, maxBytes, maxEntries, maxPathLength);
     const scan = new PluginZipScan();
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const length = bytes.byteLength;
-    if (length < 22) {
-      scan.problems.push('不是有效的 ZIP 文件');
-      return scan;
-    }
-    const eocd = PluginZip.findEocd(view, length);
-    if (eocd < 0) {
-      scan.problems.push('未找到 ZIP 中央目录');
-      return scan;
-    }
-    const entryCount = view.getUint16(eocd + 10, true);
-    const directorySize = view.getUint32(eocd + 12, true);
-    const directoryOffset = view.getUint32(eocd + 16, true);
-    if (entryCount === 0) { scan.problems.push('插件包为空'); }
-    if (entryCount > PluginLimits.MAX_ZIP_ENTRIES) {
-      scan.problems.push(`文件数量超过上限（${PluginLimits.MAX_ZIP_ENTRIES}）`);
-      return scan;
-    }
-    if (directoryOffset + directorySize > length) {
-      scan.problems.push('中央目录越界');
-      return scan;
-    }
-    if (directorySize > PluginLimits.MAX_ZIP_BYTES) {
-      scan.problems.push('目录体积异常');
-      return scan;
-    }
-
-    let cursor = directoryOffset;
-    for (let index = 0; index < entryCount; index++) {
-      if (cursor + 46 > length || view.getUint32(cursor, true) !== PluginZip.CENTRAL_SIGNATURE) {
-        scan.problems.push('中央目录条目损坏');
-        return scan;
-      }
-      const method = view.getUint16(cursor + 10, true);
-      const compressedSize = view.getUint32(cursor + 20, true);
-      const uncompressedSize = view.getUint32(cursor + 24, true);
-      const nameLength = view.getUint16(cursor + 28, true);
-      const extraLength = view.getUint16(cursor + 30, true);
-      const commentLength = view.getUint16(cursor + 32, true);
-      const externalAttributes = view.getUint32(cursor + 38, true);
-      const localHeaderOffset = view.getUint32(cursor + 42, true);
-      if (nameLength === 0 || cursor + 46 + nameLength > length) {
-        scan.problems.push('条目名越界');
-        return scan;
-      }
-      let name = '';
-      for (let offset = 0; offset < nameLength; offset++) {
-        name += String.fromCharCode(view.getUint8(cursor + 46 + offset));
-      }
+    scan.totalUncompressed = raw.totalUncompressed;
+    for (const item of raw.entries) {
       const entry = new PluginZipEntry();
-      entry.name = name;
-      entry.method = method;
-      entry.compressedSize = compressedSize;
-      entry.uncompressedSize = uncompressedSize;
-      entry.localHeaderOffset = localHeaderOffset;
-      entry.isDirectory = name.endsWith('/');
-      const mode = externalAttributes >>> 16;
-      entry.isSymlink = (mode & 0xF000) === 0xA000;
+      entry.name = item.name;
+      entry.method = item.method;
+      entry.compressedSize = item.compressedSize;
+      entry.uncompressedSize = item.uncompressedSize;
+      entry.localHeaderOffset = item.localHeaderOffset;
+      entry.isDirectory = item.isDirectory;
+      entry.isSymlink = item.isSymlink;
       scan.entries.push(entry);
-      scan.totalUncompressed += uncompressedSize;
-      cursor += 46 + nameLength + extraLength + commentLength;
     }
-
-    scan.commonRoot = PluginZip.detectCommonRoot(scan.entries);
-    scan.problems = scan.problems.concat(PluginZip.validate(scan));
+    scan.commonRoot = requireManifest ? PluginZip.detectCommonRoot(scan.entries) : '';
+    scan.problems = raw.problems.slice(0);
+    if (scan.entries.length > 0) {
+      scan.problems = scan.problems.concat(PluginZip.validatePluginLayout(scan, requireManifest));
+    }
     scan.ok = scan.problems.length === 0;
     return scan;
   }
@@ -186,23 +153,46 @@ export class PluginZip {
     return '';
   }
 
-  private static findEocd(view: DataView, length: number): number {
-    const limit = Math.max(0, length - PluginZip.MAX_COMMENT - 22);
-    for (let offset = length - 22; offset >= limit; offset--) {
-      if (view.getUint32(offset, true) === PluginZip.EOCD_SIGNATURE) { return offset; }
+  private static validatePluginLayout(scan: PluginZipScan, requireManifest: boolean): string[] {
+    const problems: string[] = [];
+    if (!requireManifest) { return problems; }
+    let hasManifest = false;
+    for (const entry of scan.entries) {
+      const name = entry.name.replace(/\/+$/, '');
+      if (PluginZip.isArchiveMetadata(name)) { continue; }
+      const relative = scan.commonRoot.length > 0 ? name.substring(scan.commonRoot.length + 1) : name;
+      if (relative === 'manifest.json') { hasManifest = true; }
     }
-    return -1;
+    if (!hasManifest) {
+      problems.push('插件包根目录缺少 manifest.json（包内顶层：' + PluginZip.topLevelSummary(scan) + '）');
+    }
+    if (scan.commonRoot.length > 0) {
+      const prefix = `${scan.commonRoot}/`;
+      for (const entry of scan.entries) {
+        const name = entry.name.replace(/\/+$/, '');
+        if (name.length === 0 || PluginZip.isArchiveMetadata(name)) { continue; }
+        if (name === scan.commonRoot) { continue; }
+        if (!name.startsWith(prefix)) {
+          problems.push(`插件包结构异常：${entry.name} 不在插件文件夹 ${scan.commonRoot}/ 内`);
+          break;
+        }
+      }
+    }
+    return problems;
   }
 
   /** Structural and path policy checks. Returns an empty list when the archive is acceptable. */
-  static validate(scan: PluginZipScan): string[] {
+  static validate(
+    scan: PluginZipScan,
+    maxBytes: number = PluginLimits.MAX_ZIP_BYTES,
+    requireManifest: boolean = true
+  ): string[] {
     const problems: string[] = [];
     if (scan.entries.length === 0) { problems.push('插件包没有文件'); }
-    if (scan.totalUncompressed > PluginLimits.MAX_ZIP_BYTES) {
-      problems.push(`解压后体积超过上限（${PluginLimits.MAX_ZIP_BYTES} 字节）`);
+    if (scan.totalUncompressed > maxBytes) {
+      problems.push(`解压后体积超过上限（${maxBytes} 字节）`);
     }
     const seen: Set<string> = new Set<string>();
-    let hasManifest = false;
     for (const entry of scan.entries) {
       const name = entry.name.replace(/\/+$/, '');
       const issue = PluginZip.checkName(name);
@@ -220,34 +210,8 @@ export class PluginZip {
       if (entry.uncompressedSize > 0 && entry.compressedSize === 0) {
         problems.push(`压缩体积异常：${entry.name}`);
       }
-      if (PluginZip.isArchiveMetadata(name)) { continue; }
-      const relative = scan.commonRoot.length > 0 ? name.substring(scan.commonRoot.length + 1) : name;
-      if (relative === 'manifest.json') { hasManifest = true; }
     }
-    if (!hasManifest) {
-      problems.push('插件包根目录缺少 manifest.json（包内顶层：' + PluginZip.topLevelSummary(scan) + '）');
-    }
-    // A shared root must explain *every* entry. A stray root-level file beside the wrapper
-    // folder would be unpacked outside the plugin directory, so the archive is refused with a
-    // structure error instead of a confusing "missing file" error later.
-    if (scan.commonRoot.length > 0) {
-      const prefix = `${scan.commonRoot}/`;
-      for (const entry of scan.entries) {
-        const name = entry.name.replace(/\/+$/, '');
-        if (name.length === 0 || PluginZip.isArchiveMetadata(name)) { continue; }
-        // 目录项 `wrapper/` 自身必须放行：zip/Finder 会把包装目录作为独立条目写进归档，
-        // 它 trimmed 后等于 commonRoot，不以 `wrapper/` 开头。曾经的写法在这里把所有
-        // 带目录项的包（macOS「压缩」、`zip -r`、GitHub Download ZIP）整包判成结构异常。
-        // 目录项 `wrapper/` 自身必须放行（zip/Finder 会把它作为独立条目写进归档）；
-        // 有些工具还把同一目录写成不带斜杠的 `wrapper`，trim 后与 commonRoot 相同，同样放行。
-        if (name === scan.commonRoot) { continue; }
-        if (!name.startsWith(prefix)) {
-          problems.push(`插件包结构异常：${entry.name} 不在插件文件夹 ${scan.commonRoot}/ 内`);
-          break;
-        }
-      }
-    }
-    return problems;
+    return problems.concat(PluginZip.validatePluginLayout(scan, requireManifest));
   }
 
   /** 顶层条目摘要（最多 6 项），让"根目录缺 manifest"这条错误自己说明包结构。 */
@@ -265,17 +229,7 @@ export class PluginZip {
   }
 
   static checkName(name: string): string {
-    if (name.length === 0) { return '空文件名'; }
-    if (name.length > PluginLimits.MAX_PATH_LENGTH) { return '文件名过长'; }
-    if (name.startsWith('/')) { return '不允许绝对路径'; }
-    if (name.includes('\\')) { return '不允许反斜杠路径'; }
-    if (name.includes(':')) { return '不允许驱动器或 URI'; }
-    if (/[\u0000-\u001f\u007f]/.test(name)) { return '文件名含控制字符'; }
-    for (const part of name.split('/')) {
-      if (part === '.' || part === '..') { return '包含路径穿越'; }
-      if (part.length === 0) { return '包含空路径段'; }
-    }
-    return '';
+    return LexiZipPolicy.checkName(name, PluginLimits.MAX_PATH_LENGTH);
   }
 
   /** Maps an archive entry to its path inside the plugin folder. */

@@ -33,9 +33,11 @@ const { PluginDataStore } = box.load('plugin/core/PluginDataStore');
   await S.setActiveVaultId(a.id);await PluginManager.init(box.contexts);
   for (const id of ['example.one', 'example.two']) {
     const record = new PluginRecord();record.id = id;record.name = id;
-    record.state = PluginState.INSTALLED_DISABLED;record.requestedCapabilities = [];
+    record.state = PluginState.INSTALLED_DISABLED;
+    record.requestedCapabilities = id === 'example.one' ? ['plugin.storage'] : [];
     await PluginRegistry.upsert(record);
   }
+  await PluginManager.grant('example.one', 'plugin.storage');
   await PluginDataStore.set('example.one','plugin-data','{"theme":"A"}');
   await PluginManager.enable('example.one');
   assert.equal(PluginManager.activeId(),'example.one');

@@ -984,9 +984,26 @@ class PluginBridge {
       }
 
       try {
-        // The synchronous return value is an ack only. The result arrives later through
-        // receiveResponse(); ignoring the ack is intentional and documented.
-        bridge.request(JSON.stringify(request));
+        const ackRaw = bridge.request(JSON.stringify(request));
+        if (ackRaw !== undefined && ackRaw !== null && ackRaw !== '') {
+          let ack = ackRaw;
+          if (typeof ackRaw === 'string') {
+            try {
+              ack = JSON.parse(ackRaw);
+            } catch (_parseError) {
+              ack = null;
+            }
+          }
+          if (isPlainObject(ack) && (ack.accepted === false || ack.ack === false)) {
+            const code = typeof ack.code === 'string' && ack.code.length > 0
+              ? ack.code
+              : ERROR_CODES.RUNTIME_UNAVAILABLE;
+            const message = typeof ack.message === 'string' && ack.message.length > 0
+              ? ack.message
+              : '宿主拒绝了该插件请求';
+            this._settle(request.id, createError(code, message));
+          }
+        }
       } catch (error) {
         this._settle(request.id, createError(
           ERROR_CODES.RUNTIME_UNAVAILABLE,
@@ -2800,6 +2817,7 @@ function createObsidianApi(options) {
   const localLogger = typeof settings.log === 'function' ? settings.log : function noopLog() {};
   const pluginId = typeof settings.pluginId === 'string' ? settings.pluginId : '';
   const vaultId = typeof settings.vaultId === 'string' ? settings.vaultId : '';
+  const platformName = typeof settings.platform === 'string' ? settings.platform : '';
   const manifest = isPlainObject(settings.manifest) ? settings.manifest : {};
   const notices = [];
 
@@ -3879,8 +3897,8 @@ function createObsidianApi(options) {
         };
       } else if (typeof command.checkCallback === 'function') {
         run = function runCheckCallback() {
-          if (command.checkCallback.call(self, false)) {
-            return command.checkCallback.call(self, true);
+          if (command.checkCallback.call(self, true)) {
+            return command.checkCallback.call(self, false);
           }
           return undefined;
         };
@@ -3985,20 +4003,83 @@ function createObsidianApi(options) {
     throw createError(ERROR_CODES.UNSUPPORTED_API, 'requestUrl 不可用：插件没有联网能力');
   }
 
-  const Platform = Object.freeze({
-    isDesktopApp: false,
-    isMobile: true,
-    isAndroidApp: false,
-    isIosApp: false,
-    isMacOS: false,
-    isWin: false,
-    isLinux: false,
-    isPhone: true,
-    isTablet: false,
-    isDesktop: false,
-    /** LexiNote extension (not part of the upstream Obsidian API). */
-    isHarmonyOS: true
-  });
+  function resolvePlatformFlags(explicitPlatform) {
+    let target = typeof explicitPlatform === 'string' ? explicitPlatform.trim().toLowerCase() : '';
+    if (!target && typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string') {
+      const ua = navigator.userAgent;
+      if (/Macintosh|Mac OS X/i.test(ua) && !/OpenHarmony|HarmonyOS|iPhone|iPad/i.test(ua)) {
+        target = 'macos';
+      } else if (/Windows NT|Win32|Win64/i.test(ua)) {
+        target = 'windows';
+      } else if (/Linux/i.test(ua) && !/Android|OpenHarmony|HarmonyOS/i.test(ua)) {
+        target = 'linux';
+      }
+    }
+    if (target === 'macos' || target === 'darwin' || target === 'mac') {
+      return Object.freeze({
+        isDesktopApp: true,
+        isMobile: false,
+        isAndroidApp: false,
+        isIosApp: false,
+        isMacOS: true,
+        isWin: false,
+        isLinux: false,
+        isPhone: false,
+        isTablet: false,
+        isDesktop: true,
+        /** LexiNote extension (not part of the upstream Obsidian API). */
+        isHarmonyOS: false
+      });
+    }
+    if (target === 'windows' || target === 'win32' || target === 'win') {
+      return Object.freeze({
+        isDesktopApp: true,
+        isMobile: false,
+        isAndroidApp: false,
+        isIosApp: false,
+        isMacOS: false,
+        isWin: true,
+        isLinux: false,
+        isPhone: false,
+        isTablet: false,
+        isDesktop: true,
+        /** LexiNote extension (not part of the upstream Obsidian API). */
+        isHarmonyOS: false
+      });
+    }
+    if (target === 'linux') {
+      return Object.freeze({
+        isDesktopApp: true,
+        isMobile: false,
+        isAndroidApp: false,
+        isIosApp: false,
+        isMacOS: false,
+        isWin: false,
+        isLinux: true,
+        isPhone: false,
+        isTablet: false,
+        isDesktop: true,
+        /** LexiNote extension (not part of the upstream Obsidian API). */
+        isHarmonyOS: false
+      });
+    }
+    return Object.freeze({
+      isDesktopApp: false,
+      isMobile: true,
+      isAndroidApp: false,
+      isIosApp: false,
+      isMacOS: false,
+      isWin: false,
+      isLinux: false,
+      isPhone: true,
+      isTablet: false,
+      isDesktop: false,
+      /** LexiNote extension (not part of the upstream Obsidian API). */
+      isHarmonyOS: true
+    });
+  }
+
+  const Platform = resolvePlatformFlags(platformName);
 
   // ---------------------------------------------------------------------------
   // Wiring
@@ -4246,6 +4327,7 @@ function parseBoot(raw) {
     protocol: PROTOCOL_VERSION,
     pluginId: payload.pluginId,
     kind,
+    platform: typeof payload.platform === 'string' ? payload.platform.trim().toLowerCase() : '',
     token: typeof payload.token === 'string' ? payload.token : '',
     runtimeVersion: typeof payload.runtimeVersion === 'string' ? payload.runtimeVersion : RUNTIME_VERSION,
     capabilities: Array.isArray(payload.capabilities)
@@ -4300,6 +4382,7 @@ function createInstance(payload, options) {
     mirror,
     pluginId: payload.pluginId,
     vaultId: payload.vaultId,
+    platform: payload.platform,
     manifest,
     log: (level, message) => {
       if (typeof config.log === 'function') {
@@ -4831,7 +4914,13 @@ function inspect() {
 }
 
 // Exactly the five host-facing entry points are enumerable. Diagnostics stay available
-// but non-enumerable so the host contract is not accidentally widened.
+// only in Node regression tests so WebView plugin scripts cannot inspect bridge internals.
+const isNodeTestEnv =
+  typeof process !== 'undefined' &&
+  process !== null &&
+  Boolean(process.versions) &&
+  typeof process.versions.node === 'string';
+
 const runtime = {
   boot,
   receiveResponse,
@@ -4853,17 +4942,31 @@ const runtime = {
   },
   unload
 };
-Object.defineProperties(runtime, {
-  inspect: { value: inspect, enumerable: false, writable: false },
-  __inspect: { value: inspect, enumerable: false, writable: false },
+const hiddenRuntimeProps = {
   protocol: { value: PROTOCOL_VERSION, enumerable: false, writable: false },
   runtimeVersion: { value: RUNTIME_VERSION, enumerable: false, writable: false }
-});
+};
+if (isNodeTestEnv) {
+  hiddenRuntimeProps.inspect = { value: inspect, enumerable: false, writable: false };
+  hiddenRuntimeProps.__inspect = { value: inspect, enumerable: false, writable: false };
+}
+Object.defineProperties(runtime, hiddenRuntimeProps);
+Object.freeze(runtime);
 
 if (typeof globalThis !== 'undefined') {
-  globalThis.__lexiRuntime = runtime;
+  Object.defineProperty(globalThis, '__lexiRuntime', {
+    value: runtime,
+    writable: false,
+    configurable: isNodeTestEnv,
+    enumerable: false
+  });
   if (typeof globalThis.window !== 'undefined' && globalThis.window !== globalThis) {
-    globalThis.window.__lexiRuntime = runtime;
+    Object.defineProperty(globalThis.window, '__lexiRuntime', {
+      value: runtime,
+      writable: false,
+      configurable: isNodeTestEnv,
+      enumerable: false
+    });
   }
 }
 

@@ -82,6 +82,7 @@ function parseBoot(raw) {
     protocol: PROTOCOL_VERSION,
     pluginId: payload.pluginId,
     kind,
+    platform: typeof payload.platform === 'string' ? payload.platform.trim().toLowerCase() : '',
     token: typeof payload.token === 'string' ? payload.token : '',
     runtimeVersion: typeof payload.runtimeVersion === 'string' ? payload.runtimeVersion : RUNTIME_VERSION,
     capabilities: Array.isArray(payload.capabilities)
@@ -136,6 +137,7 @@ function createInstance(payload, options) {
     mirror,
     pluginId: payload.pluginId,
     vaultId: payload.vaultId,
+    platform: payload.platform,
     manifest,
     log: (level, message) => {
       if (typeof config.log === 'function') {
@@ -667,7 +669,13 @@ function inspect() {
 }
 
 // Exactly the five host-facing entry points are enumerable. Diagnostics stay available
-// but non-enumerable so the host contract is not accidentally widened.
+// only in Node regression tests so WebView plugin scripts cannot inspect bridge internals.
+const isNodeTestEnv =
+  typeof process !== 'undefined' &&
+  process !== null &&
+  Boolean(process.versions) &&
+  typeof process.versions.node === 'string';
+
 const runtime = {
   boot,
   receiveResponse,
@@ -689,17 +697,31 @@ const runtime = {
   },
   unload
 };
-Object.defineProperties(runtime, {
-  inspect: { value: inspect, enumerable: false, writable: false },
-  __inspect: { value: inspect, enumerable: false, writable: false },
+const hiddenRuntimeProps = {
   protocol: { value: PROTOCOL_VERSION, enumerable: false, writable: false },
   runtimeVersion: { value: RUNTIME_VERSION, enumerable: false, writable: false }
-});
+};
+if (isNodeTestEnv) {
+  hiddenRuntimeProps.inspect = { value: inspect, enumerable: false, writable: false };
+  hiddenRuntimeProps.__inspect = { value: inspect, enumerable: false, writable: false };
+}
+Object.defineProperties(runtime, hiddenRuntimeProps);
+Object.freeze(runtime);
 
 if (typeof globalThis !== 'undefined') {
-  globalThis.__lexiRuntime = runtime;
+  Object.defineProperty(globalThis, '__lexiRuntime', {
+    value: runtime,
+    writable: false,
+    configurable: isNodeTestEnv,
+    enumerable: false
+  });
   if (typeof globalThis.window !== 'undefined' && globalThis.window !== globalThis) {
-    globalThis.window.__lexiRuntime = runtime;
+    Object.defineProperty(globalThis.window, '__lexiRuntime', {
+      value: runtime,
+      writable: false,
+      configurable: isNodeTestEnv,
+      enumerable: false
+    });
   }
 }
 

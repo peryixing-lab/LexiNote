@@ -120,6 +120,7 @@ export struct LexiWorkspaceEditor {
   private continuationOwner: string = LexiContinuationSession.newOwner();
   private continuationFocused: boolean = false;
   private pendingToolSnippet: string = '';
+  private pendingToolFormat: string = '';
   private toolSelectionStart: number = 0;
   private toolSelectionEnd: number = 0;
   private toolSelectionBody: string = '';
@@ -227,7 +228,7 @@ export struct LexiWorkspaceEditor {
   aboutToDisappear(): void {
     this.editorAttached = false; this.focusRevision++;
     if (this.pluginHandleId.length > 0) { LexiEditorBridge.unregister(this.pluginHandleId); this.pluginHandleId = ''; }
-    this.pendingToolSnippet = ''; this.showToolsPopup = false;
+    this.pendingToolSnippet = ''; this.pendingToolFormat = ''; this.showToolsPopup = false;
     this.pendingCaptureOpen = false; this.showCaptureAssistant = false;
     this.continuationFocused = false;
     LexiStorageService.unregisterDraftFlusher(this.continuationOwner);
@@ -801,6 +802,10 @@ export struct LexiWorkspaceEditor {
       return;
     }
     if (this.locked) { throw new Error('当前笔记已锁定，请先解锁'); }
+    if (!this.editing && !this.reading && this.liveController.applyFormat(action)) {
+      this.folded = false;
+      return;
+    }
     if (action === 'date' || action === 'time') {
       const now = new Date();
       const snippet = action === 'date' ? `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}` :
@@ -901,6 +906,15 @@ export struct LexiWorkspaceEditor {
 
   private queueToolAction(action: string): void {
     if (!this.loaded || this.conflictResolving || this.locked) { return; }
+    if (!this.editing && !this.reading &&
+      (action === 'bold' || action === 'italic' || action === 'strike' || action === 'highlight' ||
+      action === 'h1' || action === 'h2' || action === 'todo')) {
+      this.pendingToolSnippet = '';
+      this.pendingToolFormat = action;
+      this.pendingCaptureOpen = false;
+      this.showToolsPopup = false;
+      return;
+    }
     const selected = this.selectedToolText();
     let snippet = '';
     if (action === 'bold') { snippet = `**${selected || '粗体内容'}**`; }
@@ -929,9 +943,30 @@ export struct LexiWorkspaceEditor {
   }
 
   private insertPendingToolSnippet(): void {
+    const formatAction = this.pendingToolFormat;
+    this.pendingToolFormat = '';
     const snippet = this.pendingToolSnippet;
     this.pendingToolSnippet = '';
-    if (!snippet || !this.editorAttached || !this.loaded || this.conflictResolving) { return; }
+    if (!this.editorAttached || !this.loaded || this.conflictResolving) { return; }
+    if (formatAction) {
+      try {
+        const root = this.getUIContext().getAttachedFrameNodeById(`workspace-editor-${this.noteId}-${this.continuationOwner}`);
+        if (!root || !root.isAttached() || !root.isVisible()) { return; }
+      } catch { return; }
+      if (!this.editing && !this.reading && this.liveController.applyFormat(formatAction)) {
+        return;
+      }
+      const start = this.mapSavedCursor(this.toolSelectionBody, this.bodyText, this.toolSelectionStart);
+      const end = Math.max(start, this.mapSavedCursor(this.toolSelectionBody, this.bodyText, this.toolSelectionEnd));
+      const edit = LexiEditingActions.apply(this.bodyText, start, end, formatAction);
+      this.lastUndoAt = 0;
+      this.updateBody(edit.content);
+      this.selectionStart = edit.start; this.selectionEnd = edit.end;
+      this.reading = false; this.folded = false;
+      this.restoreEditorSelection(this.selectionStart, this.selectionEnd, this.bodyText, true);
+      return;
+    }
+    if (!snippet) { return; }
     try {
       const root = this.getUIContext().getAttachedFrameNodeById(`workspace-editor-${this.noteId}-${this.continuationOwner}`);
       if (!root || !root.isAttached() || !root.isVisible()) { return; }
@@ -1409,6 +1444,25 @@ export struct LexiWorkspaceEditor {
       .padding({ left: this.paneWidth >= 600 ? 24 : 12, right: this.paneWidth >= 600 ? 20 : 12,
         bottom: deviceInfo.deviceType === '2in1' ? 0 : 4 })
       .border({ width: { top: 0.5 }, color: this.palette.workspace_line })
+      // Separate zero-size hosts so capture assistant and version history sheets never overwrite each other.
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.showCaptureAssistant, this.captureAssistantSheet, {
+          height: this.captureSheetHeight(), width: this.windowViewportWidth >= 840 ? 680 : '100%',
+          preferType: this.windowViewportWidth >= 840 ? SheetType.CENTER : SheetType.BOTTOM,
+          radius: this.windowViewportWidth >= 840 ? LengthMetrics.vp(24) : undefined,
+          dragBar: this.windowViewportWidth < 840, showClose: true,
+          backgroundColor: this.palette.surface,
+          onDisappear: (): void => { this.captureDismissed(); }
+        })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.showHistorySheet, this.historySheetContent, {
+          height: SheetSize.LARGE,
+          width: this.windowViewportWidth >= 840 ? 740 : '100%',
+          preferType: this.windowViewportWidth >= 840 ? SheetType.CENTER : SheetType.BOTTOM,
+          radius: this.windowViewportWidth >= 840 ? LengthMetrics.vp(24) : undefined,
+          dragBar: this.windowViewportWidth < 840, showClose: true,
+          backgroundColor: this.palette.surface
+        })
     }.id(`workspace-editor-${this.noteId}-${this.continuationOwner}`).width('100%').height('100%').backgroundColor(this.palette.workspace_page)
       .onVisibleAreaChange([0], (visible: boolean, _ratio: number): void => {
         if (!visible) {
@@ -1416,22 +1470,6 @@ export struct LexiWorkspaceEditor {
           LexiContinuationSession.deactivate(this.context(), this.continuationOwner);
           this.pendingCaptureOpen = false; this.pendingToolSnippet = ''; this.showCaptureAssistant = false;
         } else if (this.continuationActive) { this.activateContinuation(false); }
-      })
-      .bindSheet($$this.showCaptureAssistant, this.captureAssistantSheet, {
-        height: this.captureSheetHeight(), width: this.windowViewportWidth >= 840 ? 680 : '100%',
-        preferType: this.windowViewportWidth >= 840 ? SheetType.CENTER : SheetType.BOTTOM,
-        radius: this.windowViewportWidth >= 840 ? LengthMetrics.vp(24) : undefined,
-        dragBar: this.windowViewportWidth < 840, showClose: true,
-        backgroundColor: this.palette.surface,
-        onDisappear: (): void => { this.captureDismissed(); }
-      })
-      .bindSheet($$this.showHistorySheet, this.historySheetContent, {
-        height: SheetSize.LARGE,
-        width: this.windowViewportWidth >= 840 ? 740 : '100%',
-        preferType: this.windowViewportWidth >= 840 ? SheetType.CENTER : SheetType.BOTTOM,
-        radius: this.windowViewportWidth >= 840 ? LengthMetrics.vp(24) : undefined,
-        dragBar: this.windowViewportWidth < 840, showClose: true,
-        backgroundColor: this.palette.surface
       })
   }
 }

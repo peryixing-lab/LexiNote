@@ -50,7 +50,7 @@ export class LexiMetadataAdapter {
     snapshot.version = revision;
     snapshot.mtime = note.updatedAt;
     snapshot.hash = LexiMetadataAdapter.contentHash(content);
-    snapshot.rawContent = content;
+    snapshot.rawContent = '';
     snapshot.supportedFields = LexiMetadataAdapter.SUPPORTED.slice(0);
     snapshot.unsupportedFields = ['sections', 'blocks', 'listItems', 'footnotes', 'frontmatter.nested', 'codeBlocks'];
 

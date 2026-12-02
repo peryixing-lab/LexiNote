@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./docs/banner.png" alt="LexiNote 知萤" width="100%" />
+</p>
+
 # 知萤 LexiNote
 
 > 面向 **HarmonyOS** 与 **macOS** 的本地优先 Markdown 笔记与知识整理应用——不绑账号、不锁死云格式，双端各自使用平台原生技术栈构建。

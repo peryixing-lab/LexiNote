@@ -1,56 +1,88 @@
 # 知萤 LexiNote
 
-知萤是一款本地优先的 Markdown 笔记与知识整理应用，包含 HarmonyOS 和 macOS 工程。
+> 面向 **HarmonyOS** 与 **macOS** 的本地优先 Markdown 笔记与知识整理应用——不绑账号、不锁死云格式，双端各自使用平台原生技术栈构建。
 
-## 分支选择
+在电脑和鸿蒙设备之间整理长期笔记时，常见问题往往不在「写不写得下」，而在这些体验割裂：
 
-本仓库按平台分支维护。**开发或构建应用时，请先选择对应平台分支**；每个平台分支的项目都位于仓库根目录。
+- Electron 或网页壳方案在 macOS / 鸿蒙设备上内存开销高，缺少真正的原生质感、快捷键和桌面适配；
+- 一旦笔记和插件依赖闭源云库，迁移导出、查看目录结构或离线打开都受制于人；
+- 希望在本地接入多模型 AI 辅助整理，又要求凭证按插件隔离保存、宿主契约透明可查，同时兼顾多平台工程独立演进。
 
-- **[HarmonyOS](https://github.com/peryixing-lab/LexiNote/tree/HarmonyOS)**：鸿蒙版，使用 ArkTS / ArkUI，适配手机、平板和二合一设备。项目根目录包含 `AppScope/`、`entry/` 和 Hvigor 配置。
-- **[macOS](https://github.com/peryixing-lab/LexiNote/tree/macOS)**：macOS 原生版，使用 SwiftUI / AppKit，面向 Apple Silicon。项目根目录包含 `LexiNote.xcodeproj`、`Sources/` 和构建脚本。
-- **main（当前分支）**：项目说明、Harness 插件源码、项目文档和许可文件。
+**`知萤（LexiNote）`** 按**平台分支**独立维护多端原生工程（HarmonyOS 使用 ArkTS / ArkUI，macOS 使用 SwiftUI / AppKit），在 `main` 分支统一沉淀 Harness 智能体插件源码、架构 RFC 与跨端开发文档。
 
-例如，克隆鸿蒙版：
+---
+
+## 平台分支与快速获取
+
+> 仓库按平台分支维护——**拉取或构建某一平台客户端时，请先切换到对应分支**，每个平台分支的根目录就是完整可编译工程。
+
+| 分支 | 目标平台与设备 | 技术栈与根目录特征 | 直达链接 |
+| :--- | :--- | :--- | :--- |
+| **`HarmonyOS`** | HarmonyOS 手机、平板与二合一设备 | ArkTS / ArkUI，含 `AppScope/`、`entry/` 与 Hvigor 配置 | [查看 HarmonyOS 分支](https://github.com/peryixing-lab/LexiNote/tree/HarmonyOS) |
+| **`macOS`** | macOS Apple Silicon 原生客户端 | SwiftUI / AppKit，含 `LexiNote.xcodeproj`、`Sources/` 与构建脚本 | [查看 macOS 分支](https://github.com/peryixing-lab/LexiNote/tree/macOS) |
+| **`main`**（当前） | 仓库总览、文档与 Harness 插件 | 项目说明、Harness 插件源码、RFC 与许可文件 | 当前分支 |
+
+仅克隆单平台代码（以鸿蒙版为例；克隆 macOS 版时将 `HarmonyOS` 替换为 `macOS`，分支名区分大小写）：
 
 ```sh
 git clone --branch HarmonyOS --single-branch https://github.com/peryixing-lab/LexiNote.git
 cd LexiNote
 ```
 
-开发 macOS 版时，将命令中的 `HarmonyOS` 替换为 `macOS`。分支名区分大小写，构建步骤见各分支 README。现有完整克隆也可运行 `git fetch origin` 后执行 `git switch HarmonyOS` 或 `git switch macOS`。
+如果本地已完整克隆仓库，也可直接拉取并切换分支：
 
-## 下载
+```sh
+git fetch origin
+git switch HarmonyOS   # 或 git switch macOS
+```
 
-安装包和插件 ZIP 通过 GitHub Releases 分发，不提交到源码分支。
+各平台具体构建与签名步骤见对应分支的 README。已有版本标签（如 `v2.0.1`）完整保留了发布时的多平台目录结构快照。
 
-- **macOS**：前往 [LexiNote 2.0.2 (macOS)](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.2-macos) 下载 Apple Silicon ARM64 DMG，要求 macOS 14+；采用 ad-hoc 签名，未做 Apple 公证。
-- **HarmonyOS**：前往 [LexiNote 2.0.1](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.1) 下载 Release 模式的未签名 HAP，安装前需自行签名。
-- **校验文件**：各 Release 均提供 `SHA256SUMS.txt` 用于核对下载文件的完整性。
+---
 
-各平台功能和系统集成存在差异，请阅读对应平台说明。
+## 直接下载安装包
+
+安装包与插件归档统一通过 **GitHub Releases** 分发，不提交进源码分支：
+
+| 平台 / 产物 | 版本标签 | 要求与签名说明 | 下载入口 |
+| :--- | :--- | :--- | :--- |
+| **macOS (ARM64 DMG)** | `v2.0.2-macos` | Apple Silicon，要求 macOS 14+；Ad-hoc 本地签名，未做 Apple 公证 | [LexiNote 2.0.2 (macOS)](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.2-macos) |
+| **HarmonyOS (HAP)** | `v2.0.1` | Release 模式**未签名** HAP，安装前需使用个人签名工具签名 | [LexiNote 2.0.1](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.1) |
+| **文件校验** | 各 Release | 每个版本均随附 `SHA256SUMS.txt` 用于核对安装包完整性 | 见对应 Release 页面 |
+
+> 各平台在系统能力集成与界面细节上存在差异，使用前请结合对应平台说明阅读。
+
+---
 
 ## Harness 智能体插件
 
-[下载 Harness 插件 ZIP](https://github.com/peryixing-lab/LexiNote/releases/download/v2.0.1/harness-lexinote-harness.zip)，在应用的「设置 → 插件」中从本地安装，并按需逐项授权。
+- **下载与安装**：获取 [Harness 插件 ZIP](https://github.com/peryixing-lab/LexiNote/releases/download/v2.0.1/harness-lexinote-harness.zip)，在应用「设置 → 插件」中从本地导入并按需逐项授权。
+- **源码与版本状态**：`main` 分支中插件源码位于 [plugins/harness](plugins/harness)（当前版本 **`1.6.0`**；上方 Release 压缩包仍指向已发布的 **`1.5.0`** 归档）。
+- **核心能力与数据隔离**：插件提供多模型配置、会话与历史记录管理；API Key 由支持此能力的宿主按插件隔离保存，插件本身无法读回密钥。宿主本地沙箱中的密钥未做额外加密，且插件宿主仍处于实验阶段——**请仅安装来源可信或经过代码审查的插件**。
+- **文档与宿主运行时**：插件构建与测试说明见 [Harness 说明](plugins/harness/README.md)；插件 SDK、契约与宿主运行时源码位于 [HarmonyOS 分支的 packages/](https://github.com/peryixing-lab/LexiNote/tree/HarmonyOS/packages)。
+- **技术借鉴**：Harness 架构借鉴了 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 与 [dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage) 项目。
 
-当前插件源码为 **1.6.0**，位于 [plugins/harness](plugins/harness)；上方下载链接仍指向已发布的 1.5.0 安装包。多模型配置、会话和历史管理由插件提供；API Key 由支持此能力的宿主按插件隔离保存，插件无法读回。宿主本地沙箱中的密钥未额外加密。插件宿主仍处于实验阶段，请只安装可信或已审查的插件。
+---
 
-插件构建与测试见 [Harness 说明](plugins/harness/README.md)。插件 SDK、契约和宿主运行时源码位于 [HarmonyOS 分支的 packages/](https://github.com/peryixing-lab/LexiNote/tree/HarmonyOS/packages)。
+## 仓库地图与项目文档
 
-Harness 借鉴了 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 和 [dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage) 项目。
+> 注：文档中所写的工程源码路径均以对应平台分支（`HarmonyOS` / `macOS`）为准。
 
-## 项目文档
+| 文档 / 目录 | 说明 |
+| :--- | :--- |
+| [分支布局与协作方式](docs/BRANCHES.md) | 多平台分支结构说明与日常开发切换规范 |
+| [各平台 PR 规范与模板](docs/PR_GUIDELINES.md) | 跨平台分支提交 PR 的检查项与模板要求 |
+| [HarmonyOS 平台说明](docs/HarmonyOS.md) | 鸿蒙端功能范围、目录约束与构建说明 |
+| [macOS 平台说明](docs/macOS.md) | macOS 原生端说明与平台适配边界 |
+| [原生插件制作规范](docs/native-plugin-authoring.md) | 原生插件开发约定与结构要求 |
+| [插件 API 参考](docs/plugin-api-reference.md) · [插件安全说明](docs/plugin-security.md) | 宿主开放能力接口与权限隔离安全边界 |
+| [Obsidian 兼容范围](docs/obsidian-compatibility.md) | 语法与知识库特性兼容清单 |
+| [贡献指南](CONTRIBUTING.md) · [架构提案与实施文档](rfcs/README.md) | 参与贡献流程与重大变更 RFC 记录 |
+| [plugins/harness](plugins/harness) | 知萤 Harness 智能体插件源码（`1.6.0`） |
 
-- [分支布局与协作方式](docs/BRANCHES.md)
-- [各平台 PR 规范与模板](docs/PR_GUIDELINES.md)
-- [HarmonyOS 平台说明](docs/HarmonyOS.md)
-- [macOS 平台说明](docs/macOS.md)
-- [原生插件制作规范](docs/native-plugin-authoring.md)
-- [插件 API 参考](docs/plugin-api-reference.md)、[插件安全说明](docs/plugin-security.md)、[Obsidian 兼容范围](docs/obsidian-compatibility.md)
-- [贡献指南](CONTRIBUTING.md)、[架构提案与实施文档](rfcs/README.md)
+---
 
-文档中的工程源码路径以对应平台分支为准。已有版本标签保存发布时的源码快照；`v2.0.1` 保留发布时的多平台目录结构。
+## 开源协议与致谢
 
-## 许可证与致谢
-
-项目采用 [GNU GPL v3.0](LICENSE)，第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。感谢 [ZhangJing-gugugaga](https://github.com/ZhangJing-gugugaga) 对插件兼容性的贡献，以及所有项目和社区贡献者。
+- 本项目采用 [GNU GPL v3.0](LICENSE) 开源协议，完整第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 特别感谢 [ZhangJing-gugugaga](https://github.com/ZhangJing-gugugaga) 对插件兼容性的贡献，以及所有项目和社区贡献者。

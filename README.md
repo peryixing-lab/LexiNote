@@ -2,7 +2,30 @@
   <img src="./docs/banner.png" alt="LexiNote 知萤" width="100%" />
 </p>
 
-# 知萤 LexiNote
+<h1 align="center">知萤 LexiNote</h1>
+
+<p align="center">
+  <strong>面向 HarmonyOS 与 macOS 的本地优先原生 Markdown 笔记与知识整理应用</strong>
+</p>
+
+<p align="center">
+  <a href="https://appgallery.huawei.com/app/detail?id=com.lovexjy.lexinote&channelId=SHARE&source=appshare"><img src="https://img.shields.io/badge/AppGallery-%E5%8D%8E%E4%B8%BA%E5%BA%94%E7%94%A8%E5%B8%82%E5%9C%BA-CF0A2C?style=flat-square" alt="华为应用市场" /></a>
+  <a href="https://github.com/peryixing-lab/LexiNote/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/LexiNote?style=flat-square&label=macOS%20Release&color=6D28D9" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/Platform-HarmonyOS%20%C2%B7%20macOS%20Apple%20Silicon-111111?style=flat-square" alt="HarmonyOS and macOS" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square" alt="GPL-3.0 License" /></a>
+</p>
+
+<p align="center">
+  <a href="https://appgallery.huawei.com/app/detail?id=com.lovexjy.lexinote&channelId=SHARE&source=appshare"><strong>华为应用市场下载</strong></a> ·
+  <a href="https://github.com/peryixing-lab/LexiNote/releases/latest"><strong>下载 macOS 版</strong></a> ·
+  <a href="#平台分支与快速获取">平台分支</a> ·
+  <a href="#安装与使用">安装与使用</a> ·
+  <a href="#harness-智能体插件">Harness 插件</a> ·
+  <a href="#项目结构与文档">项目结构</a> ·
+  <a href="#开源协议与致谢">开源协议</a>
+</p>
+
+---
 
 > 面向 **HarmonyOS** 与 **macOS** 的本地优先 Markdown 笔记与知识整理应用——不绑账号、不锁死云格式，双端各自使用平台原生技术栈构建。
 
@@ -44,14 +67,15 @@ git switch HarmonyOS   # 或 git switch macOS
 
 ---
 
-## 直接下载安装包
+## 安装与使用
 
-安装包与插件归档统一通过 **GitHub Releases** 分发，不提交进源码分支：
+鸿蒙端可直接通过华为应用市场安装，macOS 安装包与插件归档统一通过 **GitHub Releases** 分发（不提交进源码分支）：
 
-| 平台 / 产物 | 版本标签 | 要求与签名说明 | 下载入口 |
+| 平台 / 产物 | 版本 / 渠道 | 要求与签名说明 | 下载入口 |
 | :--- | :--- | :--- | :--- |
+| **HarmonyOS 正式版** | 华为应用市场 | HarmonyOS NEXT 原生应用，推荐直接从应用市场安装与更新 | [前往华为应用市场 ↗](https://appgallery.huawei.com/app/detail?id=com.lovexjy.lexinote&channelId=SHARE&source=appshare) |
 | **macOS (ARM64 DMG)** | `v2.0.2-macos` | Apple Silicon，要求 macOS 14+；Ad-hoc 本地签名，未做 Apple 公证 | [LexiNote 2.0.2 (macOS)](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.2-macos) |
-| **HarmonyOS (HAP)** | `v2.0.1` | Release 模式**未签名** HAP，安装前需使用个人签名工具签名 | [LexiNote 2.0.1](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.1) |
+| **HarmonyOS (HAP)** | `v2.0.1` | Release 模式**未签名** HAP，侧载安装前需使用个人签名工具签名 | [LexiNote 2.0.1](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.1) |
 | **文件校验** | 各 Release | 每个版本均随附 `SHA256SUMS.txt` 用于核对安装包完整性 | 见对应 Release 页面 |
 
 > 各平台在系统能力集成与界面细节上存在差异，使用前请结合对应平台说明阅读。
@@ -68,7 +92,7 @@ git switch HarmonyOS   # 或 git switch macOS
 
 ---
 
-## 仓库地图与项目文档
+## 项目结构与文档
 
 > 注：文档中所写的工程源码路径均以对应平台分支（`HarmonyOS` / `macOS`）为准。
 

@@ -1,4 +1,5 @@
 # 知萤 LexiNote
+**简体中文** · [English](./README.en.md)
 
 知萤是一款面向 HarmonyOS 的本地笔记应用，使用 ArkTS 和 ArkUI 构建。它把 Markdown 写作、知识连接与可视化整理放在同一个工作空间中，适配手机、平板和二合一设备。
 

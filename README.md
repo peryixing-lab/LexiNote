@@ -1,4 +1,5 @@
 # 知萤 LexiNote · Android
+**简体中文** · [English](./README.en.md)
 
 知萤的 Android 手机端工程，使用 Kotlin 和 Jetpack Compose，提供 Markdown 笔记、双向链接、关系图谱、思维导图、白板、版本历史与本地知识库管理。
 

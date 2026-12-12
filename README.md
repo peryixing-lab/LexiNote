@@ -1,4 +1,5 @@
 # 知萤 LexiNote · Windows 版
+**简体中文** · [English](./README.en.md)
 
 ## 分支选择
 

@@ -1,4 +1,5 @@
 # 知萤 LexiNote
+**简体中文** · [English](./README.en.md)
 
 知萤是一款本地优先的 Markdown 笔记与知识整理应用，提供 HarmonyOS 和 macOS 版本。两个平台共享写作、知识连接与可视化整理的产品方向，具体功能及系统集成以各平台说明为准。
 

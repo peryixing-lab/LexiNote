@@ -102,6 +102,72 @@ export struct LexiPluginSettingsPanel {
     return '已停用';
   }
 
+  private activePluginCount(): number {
+    let count = 0;
+    for (let i = 0; i < this.rows.length; i++) {
+      if (this.rows[i].enabled) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private harnessStatusLabel(): string {
+    for (let i = 0; i < this.rows.length; i++) {
+      if (this.rows[i].id === 'lexinote.harness' || this.rows[i].id === 'lexinote-harness') {
+        return `Harness v${this.rows[i].version} · ${this.rows[i].enabled ? '运行中' : '已安装'}`;
+      }
+    }
+    return '';
+  }
+
+  @Builder
+  private runtimeDiagnosticsCard() {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Text('插件运行时诊断体检')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.palette.text_primary)
+        if (this.harnessStatusLabel().length > 0) {
+          Blank()
+          Text(this.harnessStatusLabel())
+            .fontSize(10)
+            .fontColor(this.palette.brand)
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .backgroundColor(this.palette.brand_soft)
+            .borderRadius(10)
+        }
+      }.width('100%')
+      Row({ space: 12 }) {
+        Column({ space: 2 }) {
+          Text('协议 API').fontSize(10).fontColor(this.palette.text_secondary)
+          Text('v1.1 · 53 RPC').fontSize(11).fontWeight(FontWeight.Medium).fontColor(this.palette.text_primary)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Column({ space: 2 }) {
+          Text('密钥存储').fontSize(10).fontColor(this.palette.text_secondary)
+          Text('Asset Store 硬件密库').fontSize(11).fontWeight(FontWeight.Medium).fontColor(this.palette.text_primary)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      }.width('100%')
+      Row({ space: 12 }) {
+        Column({ space: 2 }) {
+          Text('AI 能力').fontSize(10).fontColor(this.palette.text_secondary)
+          Text('流式 / 视觉 / 思考深度').fontSize(11).fontWeight(FontWeight.Medium).fontColor(this.palette.text_primary)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Column({ space: 2 }) {
+          Text('活跃沙盒').fontSize(10).fontColor(this.palette.text_secondary)
+          Text(`${this.activePluginCount()} / ${this.rows.length} · ${this.runtimeLabel}`)
+            .fontSize(11).fontWeight(FontWeight.Medium).fontColor(this.palette.text_primary)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      }.width('100%')
+    }
+    .width('100%')
+    .padding(12)
+    .borderRadius(12)
+    .backgroundColor(this.cardColor())
+    .alignItems(HorizontalAlign.Start)
+  }
+
   private capabilityLabel(capability: string): string {
     if (capability === PluginCapability.VAULT_READ) { return '读取知识库文件'; }
     if (capability === PluginCapability.VAULT_WRITE) { return '创建/修改知识库文件'; }
@@ -361,6 +427,10 @@ export struct LexiPluginSettingsPanel {
           });
         })
       }.width('100%')
+
+      if (this.rows.length > 0) {
+        this.runtimeDiagnosticsCard()
+      }
 
       if (this.status.length > 0) {
         Text(this.status)

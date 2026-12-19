@@ -22,7 +22,9 @@ function load(name) {
 const { LexiSemanticAssistant: Assistant } = load('LexiSemanticAssistant');
 const { NoteItem } = load('LexiModels');
 function note(id, title, content = '与当前正文不同的笔记内容', tags = [], updatedAt = 0) { const n = new NoteItem(); Object.assign(n, { id, title, content, tags, updatedAt }); return n; }
-function model(vectors) { return { loads: 0, releases: 0, embeddings: 0, async loadModel() { this.loads++; }, async getEmbedding(batch) { capturedBatch = batch; this.embeddings++; return typeof vectors === 'function' ? vectors(batch) : vectors; }, async releaseModel() { this.releases++; } }; }
+function model(vectors) { let offset = 0; return { loads: 0, releases: 0, embeddings: 0, async loadModel() { this.loads++; }, async getEmbedding(batch) { const start = offset; offset += batch.length; capturedBatch.push(...batch); this.embeddings++;
+    assert.ok(batch.length <= 24, 'native embedding batch limit');
+    return typeof vectors === 'function' ? vectors(batch) : vectors.slice(start, start + batch.length); }, async releaseModel() { this.releases++; } }; }
 function defer() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
 async function tick() { await new Promise(resolve => setImmediate(resolve)); }
 function reset() { supported = true; calls = []; capturedBatch = []; timers.clear(); }
@@ -45,9 +47,9 @@ const tests = [
     reset(); const native = model(batch => batch.map(() => [1, 0])); factory = async () => native;
     const notes = [note('self', '自己'), note('same', '相同正文', body), note('gone', '已删除'), note('missing', '文件缺失'), note('unsafe', '误导]]标题'), note('linked', '已有链接'), note('duplicate-old', '同名记录', '旧版', [], 1), note('duplicate-new', '同名记录', '新版', [], 1000)];
     notes[2].trashedAt = 1; notes[3].sourceMissing = true;
-    for (let i = 0; i < 40; i++) notes.push(note('n-' + i, '普通笔记' + i, '有效正文' + i, [], 100 + i));
+    for (let i = 0; i < 140; i++) notes.push(note('n-' + i, '普通笔记' + i, '有效正文' + i, [], 100 + i));
     const result = await new Assistant().suggest(body + '\n[[已有链接]]', notes, 'self'); await tick();
-    assert.equal(result.candidateCount, 24); assert.equal(capturedBatch.length, 25); assert.equal(capturedBatch[1], '同名记录 新版'); assert.ok(!capturedBatch.includes('同名记录 旧版'));
+    assert.equal(result.candidateCount, 120); assert.equal(capturedBatch.length, 121); assert.equal(native.embeddings, 6); assert.equal(capturedBatch[1], '同名记录 新版'); assert.ok(!capturedBatch.includes('同名记录 旧版'));
     for (const forbidden of ['自己', '已删除', '文件缺失', '误导]]标题', '已有链接']) assert.ok(!capturedBatch.slice(1).some(x => x.startsWith(forbidden)));
     assert.equal(result.links.length, 6); assert.ok(result.links.every(x => x.similarity === 1));
   }],

@@ -4,7 +4,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const ts = require('/Applications/DevEco-Studio.app/Contents/tools/hvigor/hvigor/node_modules/typescript');
+const ts = require(process.env.LEXI_TYPESCRIPT || '/Applications/DevEco-Studio.app/Contents/tools/hvigor/hvigor/node_modules/typescript');
 const { createSandbox } = require('./lib/plugin-sandbox.cjs');
 const box = createSandbox(); box.reset();
 const models = box.load('plugin/model/PluginModels');
@@ -26,7 +26,7 @@ const manager = {
 };
 const sourcePath = 'entry/src/main/ets/plugin/ui/LexiPluginSettingsPanel.ets';
 let source = fs.readFileSync(sourcePath, 'utf8');
-source = source.slice(0, source.indexOf('  @Builder')) + '\n}\n';
+source = source.slice(0, source.indexOf('  @Builder')) + source.slice(source.indexOf('  private capabilityLabel('), source.indexOf('  @Builder\n  private actionButton(')) + '\n}\n';
 source = source.replace(/@\w+(?:\([^)]*\))?\s*/g, '').replace('export struct LexiPluginSettingsPanel', 'export class LexiPluginSettingsPanel');
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 } }).outputText;
 const exported = {};

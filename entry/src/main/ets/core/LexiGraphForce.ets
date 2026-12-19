@@ -1,10 +1,5 @@
 import { GraphEdge, GraphNode } from './LexiModels';
 
-export class LexiGraphForcePayload {
-  nodeIds: string[] = [];
-  edges: GraphEdge[] = [];
-}
-
 class LexiGraphForceVector {
   x: number = 0;
   y: number = 0;

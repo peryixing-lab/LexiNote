@@ -195,7 +195,145 @@ function chat(params) {
     'ai.status needs ai.inference');
   console.log('PASS ai.* is capability gated');
 
-  // 8. Clearing the binding removes the key.
+  // 8. Streaming SSE (OpenAI & Anthropic) and real HTTP cancellation (`ai.cancel`).
+  await PluginAiService.configure(JSON.stringify({
+    provider: 'openai-compatible',
+    baseUrl: 'https://api.deepseek.com',
+    model: 'deepseek-chat',
+    apiKey: 'sk-stream-1'
+  }));
+  const openAiChunks = [];
+  box.expectHttpStream({
+    status: 200,
+    chunks: [
+      'data: {"model":"deepseek-chat","choices":[{"delta":{"reasoning_content":"先查"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"你好，"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"世界","tool_calls":[{"index":0,"id":"c1","function":{"name":"read_note","arguments":"{\\"path\\":"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"a.md\\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":15,"completion_tokens":8}}\n\n',
+      'data: [DONE]\n\n'
+    ]
+  });
+  const streamedOpenAi = JSON.parse(await PluginAiService.chatStreamFor('lexinote.harness', JSON.stringify({
+    streamId: 'stream-oa-1',
+    messages: [{ role: 'user', content: '流式测试' }]
+  }), (ev) => openAiChunks.push(JSON.parse(ev))));
+  eq(streamedOpenAi.reasoning, '先查', 'streamed OpenAI reasoning');
+  eq(streamedOpenAi.text, '你好，世界', 'streamed OpenAI text');
+  eq(streamedOpenAi.toolCalls.length, 1, 'streamed OpenAI tool call');
+  eq(streamedOpenAi.toolCalls[0].arguments, '{"path":"a.md"}', 'streamed tool call args stitched');
+  eq(streamedOpenAi.usage.inputTokens, 15, 'streamed usage input');
+  eq(streamedOpenAi.usage.outputTokens, 8, 'streamed usage output');
+  ok(openAiChunks.some((c) => c.kind === 'text' && c.text === '你好，'), 'incremental text event emitted');
+  ok(openAiChunks.some((c) => c.kind === 'reasoning' && c.reasoning === '先查'), 'incremental reasoning event emitted');
+
+  await PluginAiService.configure(JSON.stringify({
+    provider: 'anthropic-compatible',
+    baseUrl: 'https://api.deepseek.com/anthropic',
+    model: 'claude-test',
+    apiKey: 'sk-stream-2'
+  }));
+  const anthropicChunks = [];
+  box.expectHttpStream({
+    status: 200,
+    chunks: [
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-test","usage":{"input_tokens":12}}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"分析"}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text"}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"完成"}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":6}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    ]
+  });
+  const streamedAnthropic = JSON.parse(await PluginAiService.chatStreamFor('lexinote.harness', JSON.stringify({
+    streamId: 'stream-an-1',
+    messages: [{ role: 'user', content: '流式测试' }]
+  }), (ev) => anthropicChunks.push(JSON.parse(ev))));
+  eq(streamedAnthropic.reasoning, '分析', 'streamed Anthropic thinking');
+  eq(streamedAnthropic.text, '完成', 'streamed Anthropic text');
+  eq(streamedAnthropic.usage.inputTokens, 12, 'streamed Anthropic input tokens');
+  eq(streamedAnthropic.usage.outputTokens, 6, 'streamed Anthropic output tokens');
+
+  // Real cancellation via ai.cancel destroys the live http request and rejects with E_CANCELLED.
+  const destroyedBefore = box.state.httpDestroyedCount;
+  box.expectHttpStream({
+    status: 200,
+    hangUntilDestroy: true,
+    chunks: ['event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"一半"}}\n\n']
+  });
+  const pendingStream = PluginAiService.chatStreamFor('lexinote.harness', JSON.stringify({
+    streamId: 'stream-cancel-1',
+    messages: [{ role: 'user', content: '请长篇大论' }]
+  }), () => {});
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const cancelRes = JSON.parse(PluginAiService.cancelFor('lexinote.harness', JSON.stringify({ streamId: 'stream-cancel-1' })));
+  eq(cancelRes.cancelled, true, 'cancelFor reports active stream cancelled');
+  await rejects(pendingStream, PluginErrorCode.CANCELLED, 'cancelled stream rejects with E_CANCELLED');
+  ok(box.state.httpDestroyedCount > destroyedBefore, 'underlying HttpRequest.destroy() invoked on cancel');
+  console.log('PASS SSE streaming (OpenAI + Anthropic) and real HTTP cancellation');
+
+  // 8.5 M2: Reasoning effort & multimodal image attachments (OpenAI + Anthropic).
+  await PluginAiService.configure(JSON.stringify({
+    provider: 'openai-compatible',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen-vl-max',
+    apiKey: 'sk-m2-qwen'
+  }));
+  box.expectHttp({
+    status: 200,
+    body: JSON.stringify({ model: 'qwen-vl-max', choices: [{ finish_reason: 'stop', message: { content: '看到一张图片' } }] })
+  });
+  await chat({
+    reasoningEffort: 'high',
+    messages: [{
+      role: 'user',
+      content: '图里是什么？',
+      images: [{ mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' }]
+    }]
+  });
+  const qwenReq = JSON.parse(box.state.httpRequests[box.state.httpRequests.length - 1].options.extraData);
+  eq(qwenReq.enable_thinking, true, 'qwen auto thinkingFormat enables thinking on high effort');
+  eq(qwenReq.thinking_budget, 16384, 'qwen high effort sets 16384 thinking_budget');
+  ok(Array.isArray(qwenReq.messages[0].content), 'OpenAI multimodal user message sends content parts array');
+  eq(qwenReq.messages[0].content[0].type, 'text', 'first part is text');
+  eq(qwenReq.messages[0].content[1].type, 'image_url', 'second part is image_url');
+  ok(qwenReq.messages[0].content[1].image_url.url.startsWith('data:image/png;base64,'), 'image_url carries base64 data URI');
+
+  await PluginAiService.configure(JSON.stringify({
+    provider: 'anthropic-compatible',
+    baseUrl: 'https://api.anthropic.com',
+    model: 'claude-3-7-sonnet',
+    apiKey: 'sk-m2-anthropic',
+    maxTokens: 2048,
+    temperature: 0.7
+  }));
+  box.expectHttp({
+    status: 200,
+    body: JSON.stringify({
+      model: 'claude-3-7-sonnet',
+      stop_reason: 'end_turn',
+      content: [{ type: 'thinking', thinking: '看图分析' }, { type: 'text', text: '是一像素图' }]
+    })
+  });
+  await chat({
+    reasoningEffort: 'medium',
+    messages: [{
+      role: 'user',
+      content: '分析图片',
+      images: [{ mimeType: 'image/jpeg', data: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==' }]
+    }]
+  });
+  const anM2Req = JSON.parse(box.state.httpRequests[box.state.httpRequests.length - 1].options.extraData);
+  eq(anM2Req.thinking.type, 'enabled', 'Anthropic medium effort enables thinking');
+  eq(anM2Req.thinking.budget_tokens, 6144, 'Anthropic medium effort budget_tokens is 6144');
+  ok(anM2Req.max_tokens > 6144, 'Anthropic max_tokens auto-expanded above thinking budget');
+  eq(anM2Req.temperature, undefined, 'Anthropic omits temperature when extended thinking enabled');
+  eq(anM2Req.messages[0].content[0].type, 'image', 'Anthropic image block serialized');
+  eq(anM2Req.messages[0].content[0].source.media_type, 'image/jpeg', 'Anthropic media_type stripped from data URI');
+  eq(anM2Req.messages[0].content[0].source.data, '/9j/4AAQSkZJRg==', 'Anthropic raw base64 stripped');
+  console.log('PASS M2 reasoningEffort & multimodal image wire serialization');
+
+  // 9. Clearing the binding removes the key.
   const cleared = JSON.parse(await PluginAiService.configure(JSON.stringify({ clear: true })));
   eq(cleared.configured, false, 'clear resets the binding');
   await rejects(chat({ messages: [{ role: 'user', content: 'hi' }] }), PluginErrorCode.MISSING_CREDENTIAL,

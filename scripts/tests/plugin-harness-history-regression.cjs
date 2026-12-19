@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createRuntime } = require('./lib/js-runtime-harness.cjs');
 const root = path.resolve(__dirname, '../..');
-const harnessDir = process.env.LEXINOTE_HARNESS_DIR || path.resolve(root, '../lexinote-Harness');
+const harnessDir = process.env.LEXINOTE_HARNESS_DIR || path.resolve(root, '../plugins/harness');
 const manifest = JSON.parse(fs.readFileSync(path.join(harnessDir, 'manifest.json'), 'utf8'));
 const source = fs.readFileSync(path.join(harnessDir, 'dist/main.js'), 'utf8');
 const key = 'harness.session.v1';
@@ -20,7 +20,7 @@ async function run(mode) {
     if (failSave && request.method === 'storage.set' && request.params.key === key) {
       return { error: { code: 'E_IO', message: '测试对话保存失败' } };
     }
-    if (holdChat && request.method === 'ai.chat') { return { manual: true }; }
+    if (holdChat && request.method === 'ai.chatStream') { return { manual: true }; }
     return null;
   } } });
   const { host, runtime } = handle;
@@ -96,11 +96,11 @@ async function run(mode) {
     holdChat = true;
     input().value = '保持当前对话';
     input().dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: false, isComposing: false });
-    await until(() => host.pending.some(request => request.method === 'ai.chat'));
+    await until(() => host.pending.some(request => request.method === 'ai.chatStream'));
     assert.equal(button('历史').disabled, true);
     button('历史').dispatchEvent({ type: 'click' });
     assert.equal(surface().querySelector('.harness-history'), null);
-    host.respond(host.pending.find(request => request.method === 'ai.chat'), { text: '当前对话完成', toolCalls: [] });
+    host.respond(host.pending.find(request => request.method === 'ai.chatStream'), { text: '当前对话完成', toolCalls: [] });
     await until(() => surface().textContent.includes('当前对话完成') && button('发送'));
     holdChat = false;
     draft('重启后的草稿');

@@ -18,6 +18,7 @@ export class PluginRpcMethod {
   static readonly VAULT_WRITE: string = 'vault.writeText';
   static readonly VAULT_RENAME: string = 'vault.renameText';
   static readonly VAULT_DELETE: string = 'vault.deleteText';
+  static readonly VAULT_SEMANTIC_SEARCH: string = 'vault.semanticSearch';
 
   static readonly METADATA_GET: string = 'metadata.get';
 
@@ -40,6 +41,8 @@ export class PluginRpcMethod {
 
   static readonly AI_STATUS: string = 'ai.status';
   static readonly AI_CHAT: string = 'ai.chat';
+  static readonly AI_CHAT_STREAM: string = 'ai.chatStream';
+  static readonly AI_CANCEL: string = 'ai.cancel';
   static readonly AI_CONFIGURE: string = 'ai.configure';
   static readonly AI_MODELS: string = 'ai.models';
   static readonly AI_BALANCE: string = 'ai.balance';
@@ -82,6 +85,7 @@ export class PluginRpcMethod {
     PluginRpcMethod.VAULT_WRITE,
     PluginRpcMethod.VAULT_RENAME,
     PluginRpcMethod.VAULT_DELETE,
+    PluginRpcMethod.VAULT_SEMANTIC_SEARCH,
     PluginRpcMethod.METADATA_GET,
     PluginRpcMethod.WORKSPACE_ACTIVE_FILE,
     PluginRpcMethod.WORKSPACE_OPEN_FILE,
@@ -99,6 +103,8 @@ export class PluginRpcMethod {
     PluginRpcMethod.UI_CONFIRM,
     PluginRpcMethod.AI_STATUS,
     PluginRpcMethod.AI_CHAT,
+    PluginRpcMethod.AI_CHAT_STREAM,
+    PluginRpcMethod.AI_CANCEL,
     PluginRpcMethod.AI_CONFIGURE,
     PluginRpcMethod.AI_MODELS,
     PluginRpcMethod.AI_BALANCE,
@@ -132,6 +138,7 @@ export class PluginRpcMethod {
   static capabilityOf(method: string): string {
     if (method.startsWith('vault.list') || method === PluginRpcMethod.VAULT_READ ||
       method === PluginRpcMethod.VAULT_GET_BY_PATH || method === PluginRpcMethod.VAULT_GET_BY_ID ||
+      method === PluginRpcMethod.VAULT_SEMANTIC_SEARCH ||
       method === PluginRpcMethod.MINDMAP_LIST || method === PluginRpcMethod.MINDMAP_GET ||
       method === PluginRpcMethod.CANVAS_LIST || method === PluginRpcMethod.CANVAS_GET) { return 'vault.read'; }
     if (method === PluginRpcMethod.VAULT_CREATE || method === PluginRpcMethod.VAULT_WRITE ||
@@ -162,6 +169,7 @@ export class PluginRpcMethod {
     if (event.startsWith('workspace.')) { return 'workspace.views'; }
     if (event.startsWith('editor.')) { return 'editor.read'; }
     if (event.startsWith('metadata.')) { return 'notes.metadata.read'; }
+    if (event.startsWith('ai.')) { return 'ai.inference'; }
     return '';
   }
 }
@@ -428,12 +436,31 @@ export class PluginStorageParams {
   }
 }
 
+export class PluginSemanticSearchParams {
+  vaultId: string = '';
+  query: string = '';
+  limit: number = 8;
+
+  static from(raw: string): PluginSemanticSearchParams {
+    const parsed = JSON.parse(raw) as Record<string, Object>;
+    const params = new PluginSemanticSearchParams();
+    if (typeof parsed['vaultId'] === 'string') { params.vaultId = parsed['vaultId'] as string; }
+    if (typeof parsed['query'] === 'string') { params.query = (parsed['query'] as string).trim(); }
+    if (typeof parsed['limit'] === 'number' && Number.isFinite(parsed['limit'] as number)) {
+      params.limit = Math.max(1, Math.min(20, Math.floor(parsed['limit'] as number)));
+    }
+    return params;
+  }
+}
+
 /** One `ai.chat` turn. Messages/tools are JSON-safe records defined by the SDK. */
 export class PluginAiChatParams {
   messages: Record<string, Object>[] = [];
   tools: Record<string, Object>[] = [];
   maxTokens: number = 0;
   temperature: number = -1;
+  streamId: string = '';
+  reasoningEffort: string = '';
 
   static from(raw: string): PluginAiChatParams {
     const parsed = JSON.parse(raw) as Record<string, Object>;
@@ -446,6 +473,24 @@ export class PluginAiChatParams {
     }
     if (typeof parsed['maxTokens'] === 'number') { params.maxTokens = parsed['maxTokens'] as number; }
     if (typeof parsed['temperature'] === 'number') { params.temperature = parsed['temperature'] as number; }
+    if (typeof parsed['streamId'] === 'string') { params.streamId = (parsed['streamId'] as string).trim(); }
+    if (typeof parsed['reasoningEffort'] === 'string') {
+      const effort = (parsed['reasoningEffort'] as string).trim().toLowerCase();
+      if (effort === 'off' || effort === 'low' || effort === 'medium' || effort === 'high') {
+        params.reasoningEffort = effort;
+      }
+    }
+    return params;
+  }
+}
+
+export class PluginAiCancelParams {
+  streamId: string = '';
+
+  static from(raw: string): PluginAiCancelParams {
+    const parsed = JSON.parse(raw) as Record<string, Object>;
+    const params = new PluginAiCancelParams();
+    if (typeof parsed['streamId'] === 'string') { params.streamId = (parsed['streamId'] as string).trim(); }
     return params;
   }
 }

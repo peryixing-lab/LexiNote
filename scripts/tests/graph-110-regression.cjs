@@ -4,7 +4,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require(process.env.LEXI_TYPESCRIPT || '/Applications/DevEco-Studio.app/Contents/tools/hvigor/hvigor/node_modules/typescript');
 const modules = new Map();
-let workerFails = false, workerCalls = 0, latestPayload = '';
+let workerFails = false, workerCalls = 0, latestPayload;
+const collections = { Map, Array: { from: array => Array.from(array), create: (length, value) => new Array(length).fill(value) } };
 const taskpool = {execute(fn,payload) {
   workerCalls++; latestPayload=payload;
   return new Promise((resolve,reject)=>setImmediate(()=> {
@@ -20,6 +21,7 @@ function load(name) {
   vm.runInThisContext('(function(require,module,exports){'+js+'\n})',{filename})(spec=> {
     if(spec.startsWith('./')) return load(spec.slice(2));
     if(spec==='@kit.ArkTS') return {taskpool};
+    if(spec==='@arkts.collections') return {default: collections, collections};
     throw new Error('Unexpected import '+spec);
   },mod,mod.exports);
   modules.set(name,mod.exports);return mod.exports;
@@ -39,7 +41,8 @@ function finite(data){for(const n of data.nodes){assert.ok(Number.isFinite(n.x)&
   assert.equal(workerCalls,1); // Scheduling happens before any asynchronous force result.
   const asyncData=await pending;
   assert.deepEqual(asyncData,sync);finite(asyncData);
-  assert.ok(!latestPayload.includes('正文不可跨线程'));
+  assert.ok(!latestPayload.get('nodeIds').includes('正文不可跨线程'));
+  assert.ok(!latestPayload.get('edgeSources').includes('正文不可跨线程'));
   assert.equal(asyncData.edges.filter(e=>e.kind==='link').length,2);
   console.log('PASS async graph matches synchronous topology and deterministic positions, only IDs/endpoints cross boundary');
   const local=await G.localAsync(asyncData,'a');

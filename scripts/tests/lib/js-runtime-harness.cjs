@@ -52,6 +52,8 @@ const METHOD_TABLE = {
   'storage.remove': { key: 'string' },
   'ai.status': {},
   'ai.chat': { messages: 'array', tools: 'array' },
+  'ai.chatStream': { messages: 'array', tools: 'array', streamId: 'string' },
+  'ai.cancel': { streamId: 'string' },
   'ai.configure': {},
   'ai.models': {},
   'ai.balance': {},
@@ -602,6 +604,8 @@ function createFakeHost(options) {
             temperature: 0.3
           }
         };
+      case 'ai.cancel': return { result: { cancelled: true, streamId: params.streamId } };
+      case 'ai.chatStream':
       case 'ai.chat': {
         state.aiCalls.push(clone(params));
         const next = state.aiReplies.length > 0

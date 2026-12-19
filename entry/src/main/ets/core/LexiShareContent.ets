@@ -10,6 +10,22 @@ export class LexiShareRecord {
   isMarkdownFile: boolean = false;
 }
 
+export class LexiShareAssetRef {
+  placeholder: string = '';
+  uri: string = '';
+  fileName: string = '';
+  mime: string = '';
+}
+
+export class LexiInsertPayload {
+  eventId: string = '';
+  sourceApp: string = '';
+  noteId: string = '';
+  noteTitle: string = '';
+  markdown: string = '';
+  assets: LexiShareAssetRef[] = [];
+}
+
 export class LexiShareDraft {
   captureId: string = '';
   receivedFingerprint: string = '';
@@ -20,6 +36,7 @@ export class LexiShareDraft {
   notice: string = '';
   fileUri: string = '';
   isMarkdownFile: boolean = false;
+  assets: LexiShareAssetRef[] = [];
 }
 
 /** Text-only clipping and Markdown file editing. No HTML renderer or network requests are used. */

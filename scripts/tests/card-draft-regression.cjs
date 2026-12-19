@@ -34,6 +34,7 @@ const cardRoute = section(indexSource,
   "            if (request.lexiFormAction === 'quick' || request.lexiFormAction === 'voice') {",
   "else if (request.lexiFormAction === 'daily')");
 const editorMethods =
+  section(editorSource, '  private handleEcosystemInsert(', '  private async applyIncomingEcosystemInsert(') +
   section(editorSource, '  private async loadFromRoute(', '  private templateNote(') +
   section(editorSource, '  private scheduleSave(', '  private refreshDerived(') +
   section(editorSource, '  private finishLoadingRoute(', '  @Builder\n  private historySheetContent(') +

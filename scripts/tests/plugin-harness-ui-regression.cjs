@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createRuntime } = require('./lib/js-runtime-harness.cjs');
 const root = path.resolve(__dirname, '../..');
-const harnessDir = process.env.LEXINOTE_HARNESS_DIR || path.resolve(root, '../lexinote-Harness');
+const harnessDir = process.env.LEXINOTE_HARNESS_DIR || path.resolve(root, '../plugins/harness');
 const manifest = JSON.parse(fs.readFileSync(path.join(harnessDir, 'manifest.json'), 'utf8'));
 const source = fs.readFileSync(path.join(harnessDir, 'dist/main.js'), 'utf8');
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
@@ -29,7 +29,7 @@ async function run(mode) {
       return { error: { code: 'E_INVALID_ARGUMENT', message: '测试保存失败' } };
     }
     if (request.method === 'ai.balance' && delayBalance) { return { manual: true }; }
-    if (request.method === 'ai.chat' && delayChat) { return { manual: true }; }
+    if (request.method === 'ai.chatStream' && delayChat) { return { manual: true }; }
     if (request.method === 'ai.models' && failModels) {
       return { error: { code: 'E_MODEL_UNAVAILABLE', message: '测试模型列表获取失败' } };
     }
@@ -113,7 +113,9 @@ async function run(mode) {
     ok(!host.state.storage.get('harness.services.v1').includes('private-key'));
     eq(surface().querySelector('.harness-provider-name').textContent, '我的中转服务');
     ok(surface().querySelector('.harness-models-service').textContent.includes('我的中转服务'));
-    eq(surface().querySelector('.harness-composer').querySelectorAll('select').length, 0);
+    const selects = surface().querySelector('.harness-composer').querySelectorAll('select');
+    eq(selects.length, 1);
+    eq(selects[0].getAttribute('aria-label'), '思考强度');
     eq(surface().querySelectorAll('.harness-model-option').map((item) => item.getAttribute('aria-label')),
       ['切换到 custom-model', '切换到 other-model']);
     click('关闭');
@@ -203,14 +205,14 @@ async function run(mode) {
     delayChat = true;
     composer.value = '正在执行';
     composer.dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: false, isComposing: false });
-    await until(() => host.pending.some((item) => item.method === 'ai.chat'));
+    await until(() => host.pending.some((item) => item.method === 'ai.chatStream'));
     eq(surface().querySelector('.harness-model-trigger').disabled, true);
     const count = host.calls.filter((call) => call.method === 'ai.configure').length;
     surface().querySelector('.harness-model-trigger').dispatchEvent({ type: 'click' });
     eq(surface().querySelector('.harness-models'), null);
     await tick();
     eq(host.calls.filter((call) => call.method === 'ai.configure').length, count);
-    host.respond(host.pending.find((item) => item.method === 'ai.chat'), { text: '完成', toolCalls: [] });
+    host.respond(host.pending.find((item) => item.method === 'ai.chatStream'), { text: '完成', toolCalls: [] });
     await until(() => surface().textContent.includes('完成'));
     await until(() => surface().querySelectorAll('button').some((node) => node.textContent === '发送'));
     console.log(`PASS ${mode}: stale balance ignored and active turn prevents model changes`);

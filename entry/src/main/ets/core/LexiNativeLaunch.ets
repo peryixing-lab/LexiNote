@@ -17,7 +17,8 @@ export class LexiNativeLaunch {
 
   static receive(want: Want): void {
     const uri = typeof want.uri === 'string' ? want.uri.trim() : '';
-    if (uri.toLowerCase().startsWith('lexinote://import')) {
+    const lowerUri = uri.toLowerCase();
+    if (lowerUri.startsWith('lexinote://import') || lowerUri.startsWith('lexinote://insert')) {
       return;
     }
     if (uri.startsWith('lexinote://')) {

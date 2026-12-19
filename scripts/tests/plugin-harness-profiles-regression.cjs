@@ -6,7 +6,7 @@ const path = require('node:path');
 const { createSandbox } = require('./lib/plugin-sandbox.cjs');
 const { createRuntime } = require('./lib/js-runtime-harness.cjs');
 const root = path.resolve(__dirname, '../..');
-const harnessDir = process.env.LEXINOTE_HARNESS_DIR || path.resolve(root, '../lexinote-Harness');
+const harnessDir = process.env.LEXINOTE_HARNESS_DIR || path.resolve(root, '../plugins/harness');
 const manifest = JSON.parse(fs.readFileSync(path.join(harnessDir, 'manifest.json'), 'utf8'));
 const source = fs.readFileSync(path.join(harnessDir, 'dist/main.js'), 'utf8');
 const { STORAGE_KEY } = require(path.join(harnessDir, 'src/profile-store'));
@@ -28,6 +28,9 @@ async function run(mode) {
   const held = [];
   handle = createRuntime({ mode, host: { responder(request) {
     if (!request.method.startsWith('ai.')) { return null; }
+    if (request.method === 'ai.chatStream') {
+      return { error: { code: 'E_UNSUPPORTED_API', message: 'legacy host only supports ai.chat' } };
+    }
     const method = request.method.slice(3);
     if (typeof ai[method] !== 'function') { return null; }
     const hold = holdBalances && method === 'balance';
@@ -93,8 +96,8 @@ async function run(mode) {
       'plugin storage never holds an API key');
     assert.ok(![...box.state.prefs.values()].some(value => String(value).includes('secret-')),
       'general prefs never hold plaintext secrets');
-    assert.ok([...box.state.secretPrefs.entries()].some(([key, value]) =>
-      key.startsWith('pluginAiSecret.v2.') && String(value).includes('secret-router')),
+    assert.ok([...box.state.assetStore.entries()].some(([key, value]) =>
+      key.startsWith('lexinote.plugin.secret:pluginAiSecret.v2.') && Buffer.from(value).toString() === 'secret-router'),
     'isolated host secret store holds key separately from binding prefs');
     respond({ data: [{ id: 'vendor/beta' }, { id: 'vendor/router-only' }] });
     click('获取模型');

@@ -1,4 +1,5 @@
 import { LexiTheme, LexiThemePalette } from '../core/LexiTheme';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { uiMaterial } from '@kit.ArkUI';
 import { LexiIcon } from './LexiIcon';
 import { LexiTitleBackdrop } from './LexiTitleBackdrop';
@@ -16,28 +17,46 @@ export struct LexiBackHeader {
   onBack: () => void = () => {};
   onAction: () => void = () => {};
   @State private immersiveSupported: boolean = false;
+  private backMaterialKey: string = '';
+  private backMaterialCache: uiMaterial.ImmersiveMaterial | undefined = undefined;
+  private actionMaterialKey: string = '';
+  private actionMaterialCache: uiMaterial.ImmersiveMaterial | undefined = undefined;
+
   private backMaterial(): uiMaterial.ImmersiveMaterial {
-    return new uiMaterial.ImmersiveMaterial({
+    const key: string = `${this.palette.title_chip_surface}|${this.palette.dock_light}`;
+    if (this.backMaterialCache && this.backMaterialKey === key) {
+      return this.backMaterialCache;
+    }
+    this.backMaterialKey = key;
+    this.backMaterialCache = new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
       materialColor: this.palette.title_chip_surface,
       interactive: true,
       applyShadow: true,
       lightEffect: { color: this.palette.dock_light }
     });
+    return this.backMaterialCache;
   }
+
   private actionMaterial(): uiMaterial.ImmersiveMaterial {
-    return new uiMaterial.ImmersiveMaterial({
+    const key: string = `${this.palette.title_chip_active}|${this.palette.dock_light}`;
+    if (this.actionMaterialCache && this.actionMaterialKey === key) {
+      return this.actionMaterialCache;
+    }
+    this.actionMaterialKey = key;
+    this.actionMaterialCache = new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
       materialColor: this.palette.title_chip_active,
       interactive: true,
       applyShadow: true,
       lightEffect: { color: this.palette.dock_light }
     });
+    return this.actionMaterialCache;
   }
 
   aboutToAppear(): void {
     try {
-      this.immersiveSupported = uiMaterial.isImmersiveMaterialSupported();
+      this.immersiveSupported = deviceInfo.apiAvailable('26.0.0') && uiMaterial.isImmersiveMaterialSupported();
     } catch {
       this.immersiveSupported = false;
     }

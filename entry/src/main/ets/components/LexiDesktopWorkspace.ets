@@ -14,12 +14,15 @@ import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { LexiHotkeySettings } from '../core/LexiHotkeySettings';
 import { LexiShortcutRouter } from '../core/LexiShortcutRouter';
+import { LexiLinkActions } from '../core/LexiLinkActions';
+import { LexiEcosystemLink } from '../core/LexiEcosystemLink';
 import { LexiI18n } from '../core/LexiI18n';
 import { LexiInterfaceSettings } from '../core/LexiInterfaceSettings';
 import { LexiContextSurface } from './LexiContextSurface';
 import { LexiContextTarget } from '../core/LexiContextModels';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { LexiIcon } from './LexiIcon';
+import { LexiRailIconButton } from './LexiRailIconButton';
 import { LexiWorkspaceEditor } from './LexiWorkspaceEditor';
 import { LexiWorkspaceRightSidebar } from './LexiWorkspaceRightSidebar';
 import { LexiWorkspaceMindMap } from './LexiWorkspaceMindMap';
@@ -95,8 +98,6 @@ export struct LexiDesktopWorkspace {
   @State private sidebarDragWidth: number = 244;
   private sidebarDragStartWidth: number = 244;
   @State private rightSidebarOpen: boolean = false;
-  @State private hoveredRailId: string = '';
-  @State private pressedRailId: string = '';
   @State private rightSidebarResizing: boolean = false;
   @State private rightSidebarResizeHovered: boolean = false;
   @State private rightSidebarDragWidth: number = 280;
@@ -634,7 +635,7 @@ export struct LexiDesktopWorkspace {
       let match = pattern.exec(note.content); let target = '';
       while (match) { if (caret >= match.index && caret <= match.index + match[0].length) { target = match[1] ? match[1].split('|')[0].split('#')[0] : match[3]; break; } match = pattern.exec(note.content); }
       if (!target) { throw new Error('请将光标放在链接中'); }
-      if (/^https?:\/\//i.test(target)) { await this.context().startAbility({ action: 'ohos.want.action.viewData', uri: target }); return true; }
+      if (/^https?:\/\//i.test(target)) { await LexiLinkActions.openExternal(this.context(), target); return true; }
       const found = this.notes.find((item: NoteItem): boolean => item.vaultId === note.vaultId && item.trashedAt === 0 && (item.id === target || item.title === target));
       if (!found) { throw new Error('链接对应的笔记不存在'); }
       if (command === 'link-open-group') { await this.openGroup(found.id); }
@@ -644,6 +645,35 @@ export struct LexiDesktopWorkspace {
     if (command === 'export-pdf') {
       await this.flushAll(); const note = await LexiStorageService.getNoteById(this.selectedId);
       if (!note) { throw new Error('请先打开笔记'); } await LexiExportService.pdf(this.context(), note); return true;
+    }
+    if (command === 'export-pdf-lumikit-protect' || command === 'export-pdf-lumikit-compress') {
+      await this.flushAll(); const note = await LexiStorageService.getNoteById(this.selectedId);
+      if (!note) { throw new Error('请先打开笔记'); }
+      const toolId = command === 'export-pdf-lumikit-compress' ? 'pdf-compress' : 'pdf-protect';
+      await LexiExportService.exportPdfToLumiKit(this.context(), note, toolId);
+      return true;
+    }
+    if (command === 'lumikit-doc-scan' || command === 'lumikit-image-ocr') {
+      await this.flushAll(); const note = await LexiStorageService.getNoteById(this.selectedId);
+      if (!note) { throw new Error('请先打开笔记'); }
+      const toolId = command === 'lumikit-doc-scan' ? 'doc-scan' : 'image-ocr';
+      const noteTitle = MarkdownEngine.displayTitle(note).slice(0, 80);
+      AppStorage.setOrCreate('lexiActiveEditorNoteId', note.id);
+      const uri = LexiEcosystemLink.lumiKitToolLaunchUri(toolId, note.id, noteTitle);
+      await this.context().startAbility({
+        action: 'ohos.want.action.viewData',
+        entities: ['entity.system.browsable'],
+        uri: uri,
+        parameters: {
+          'lumiToolId': toolId,
+          'lumiSourceApp': 'LexiNote',
+          'lumiCallbackApp': 'lexinote',
+          'lumiCallbackAction': 'insert',
+          'lumiCallbackNoteId': note.id,
+          'lumiCallbackNoteTitle': noteTitle
+        }
+      });
+      return true;
     }
     if (command === 'open-window' || command === 'move-window') {
       await this.flushAll();
@@ -752,8 +782,15 @@ export struct LexiDesktopWorkspace {
         return;
       }
       if (command === 'reading') {
-        const tab = this.tabs.find((item: LexiWorkspaceTab): boolean => item.noteId === this.selectedId);
-        if (tab && !this.selectedId.startsWith('map:') && this.activeSection <= 1) { tab.controller.toggleReading(); }
+        if (this.routeActive) {
+          if (!LexiShortcutRouter.toggleRoutedReading(this.routingStack)) { throw new Error(this.tr('选择或新建一篇笔记')); }
+          return;
+        }
+        const tab = this.activeEditor();
+        if (!tab || tab.noteId.startsWith('map:') || this.activeSection > 1) {
+          throw new Error(this.tr('选择或新建一篇笔记'));
+        }
+        tab.controller.toggleReading();
         return;
       }
       await this.flushAll();
@@ -827,48 +864,33 @@ export struct LexiDesktopWorkspace {
 
   @Builder
   private iconButton($$: LexiWorkspaceActionParams) {
-    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-      LexiIcon({ name: $$.iconName, iconSize: 19, muted: !$$.selected })
-    }
-    .id(`workspace-action-${$$.iconName}`).width(LexiTokens.LAYOUT_ICON_RAIL).height(LexiTokens.LAYOUT_ICON_RAIL).padding(0).borderRadius(LexiTokens.RADIUS_SM)
-    .backgroundColor(this.pressedRailId === $$.iconName ? LexiTokens.pressedBg(this.palette)
-      : ($$.selected ? this.palette.workspace_selection : (this.hoveredRailId === $$.iconName ? LexiTokens.hoverBg(this.palette) : Color.Transparent)))
-    .scale({ x: LexiMotion.pressScale(this.pressedRailId === $$.iconName), y: LexiMotion.pressScale(this.pressedRailId === $$.iconName) })
-    .animation(LexiMotion.param(LexiMotion.DUR_MICRO, LexiMotion.easeOut()))
-    .onHover((hovered: boolean): void => {
-      this.hoveredRailId = hovered ? $$.iconName : (this.hoveredRailId === $$.iconName ? '' : this.hoveredRailId);
+    LexiRailIconButton({
+      buttonId: `workspace-action-${$$.iconName}`,
+      iconKind: 'lexi',
+      iconName: $$.iconName,
+      iconSize: 19,
+      buttonSize: LexiTokens.LAYOUT_ICON_RAIL,
+      selected: $$.selected,
+      mutedWhenUnselected: true,
+      tooltip: $$.label,
+      tooltipPlacement: Placement.Right,
+      action: $$.action
     })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) { this.pressedRailId = $$.iconName; }
-      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-        if (this.pressedRailId === $$.iconName) { this.pressedRailId = ''; }
-      }
-    })
-    .accessibilityText($$.label).onClick($$.action)
   }
 
   @Builder
   private settingsGearButton() {
-    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-      SymbolGlyph($r('sys.symbol.gearshape'))
-        .fontSize(19)
-        .fontColor([this.palette.text_secondary])
-    }
-    .id('workspace-settings-gear').width(LexiTokens.LAYOUT_ICON_RAIL).height(LexiTokens.LAYOUT_ICON_RAIL).padding(0).borderRadius(LexiTokens.RADIUS_SM)
-    .backgroundColor(this.pressedRailId === 'settings' ? LexiTokens.pressedBg(this.palette)
-      : (this.hoveredRailId === 'settings' ? LexiTokens.hoverBg(this.palette) : Color.Transparent))
-    .scale({ x: LexiMotion.pressScale(this.pressedRailId === 'settings'), y: LexiMotion.pressScale(this.pressedRailId === 'settings') })
-    .animation(LexiMotion.param(LexiMotion.DUR_MICRO, LexiMotion.easeOut()))
-    .onHover((hovered: boolean): void => {
-      this.hoveredRailId = hovered ? 'settings' : (this.hoveredRailId === 'settings' ? '' : this.hoveredRailId);
+    LexiRailIconButton({
+      buttonId: 'workspace-settings-gear',
+      iconKind: 'symbol',
+      symbolRes: $r('sys.symbol.gearshape'),
+      iconSize: 19,
+      buttonSize: LexiTokens.LAYOUT_ICON_RAIL,
+      selected: false,
+      tooltip: this.tr('设置'),
+      tooltipPlacement: Placement.Right,
+      action: (): void => { this.onOpenSettings(); }
     })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) { this.pressedRailId = 'settings'; }
-      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-        if (this.pressedRailId === 'settings') { this.pressedRailId = ''; }
-      }
-    })
-    .accessibilityText(this.tr('设置')).onClick((): void => { this.onOpenSettings(); })
   }
 
   @Builder
@@ -908,53 +930,88 @@ export struct LexiDesktopWorkspace {
   @Builder
   private rail() {
     Column({ space: 8 }) {
-      if (this.commandVisible('vault')) { this.iconButton({ iconName: 'dock-vault', label: this.tr('知识库'), action: (): void => { this.routingStack.clear(); this.onSelectSection(1); }, selected: this.activeSection <= 1 }) }
-      if (this.commandVisible('switcher')) { Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-        LexiIcon({ name: 'search', iconSize: 19 })
-      }.id('workspace-quick-switcher').width(LexiTokens.LAYOUT_ICON_RAIL).height(LexiTokens.LAYOUT_ICON_RAIL).padding(0).borderRadius(LexiTokens.RADIUS_SM)
-        .backgroundColor(this.pressedRailId === 'switcher' ? LexiTokens.pressedBg(this.palette)
-          : (this.hoveredRailId === 'switcher' ? LexiTokens.hoverBg(this.palette) : Color.Transparent))
-        .scale({ x: LexiMotion.pressScale(this.pressedRailId === 'switcher'), y: LexiMotion.pressScale(this.pressedRailId === 'switcher') })
-        .animation(LexiMotion.param(LexiMotion.DUR_MICRO, LexiMotion.easeOut()))
-        .onHover((hovered: boolean): void => { this.hoveredRailId = hovered ? 'switcher' : (this.hoveredRailId === 'switcher' ? '' : this.hoveredRailId); })
-        .onTouch((event: TouchEvent): void => {
-          if (event.type === TouchType.Down) { this.pressedRailId = 'switcher'; }
-          else if (event.type === TouchType.Up || event.type === TouchType.Cancel) { if (this.pressedRailId === 'switcher') { this.pressedRailId = ''; } }
+      if (this.commandVisible('vault')) {
+        LexiRailIconButton({
+          buttonId: 'workspace-action-dock-vault',
+          iconKind: 'lexi',
+          iconName: 'dock-vault',
+          iconSize: 19,
+          buttonSize: LexiTokens.LAYOUT_ICON_RAIL,
+          selected: this.activeSection <= 1,
+          mutedWhenUnselected: true,
+          tooltip: this.tr('知识库'),
+          tooltipPlacement: Placement.Right,
+          action: (): void => { this.routingStack.clear(); this.onSelectSection(1); }
         })
-        .accessibilityText(this.tr('快速切换文档'))
-        .onClick((): void => { this.openPalette('switcher'); }) }
-      if (this.commandVisible('commands')) { Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-        Text('⌘').fontSize(20).fontColor(this.palette.text_secondary)
-      }.id('workspace-command-palette').width(LexiTokens.LAYOUT_ICON_RAIL).height(LexiTokens.LAYOUT_ICON_RAIL).padding(0).borderRadius(LexiTokens.RADIUS_SM)
-        .backgroundColor(this.pressedRailId === 'commands' ? LexiTokens.pressedBg(this.palette)
-          : (this.hoveredRailId === 'commands' ? LexiTokens.hoverBg(this.palette) : Color.Transparent))
-        .scale({ x: LexiMotion.pressScale(this.pressedRailId === 'commands'), y: LexiMotion.pressScale(this.pressedRailId === 'commands') })
-        .animation(LexiMotion.param(LexiMotion.DUR_MICRO, LexiMotion.easeOut()))
-        .onHover((hovered: boolean): void => { this.hoveredRailId = hovered ? 'commands' : (this.hoveredRailId === 'commands' ? '' : this.hoveredRailId); })
-        .onTouch((event: TouchEvent): void => {
-          if (event.type === TouchType.Down) { this.pressedRailId = 'commands'; }
-          else if (event.type === TouchType.Up || event.type === TouchType.Cancel) { if (this.pressedRailId === 'commands') { this.pressedRailId = ''; } }
+      }
+      if (this.commandVisible('switcher')) {
+        LexiRailIconButton({
+          buttonId: 'workspace-quick-switcher',
+          iconKind: 'lexi',
+          iconName: 'search',
+          iconSize: 19,
+          buttonSize: LexiTokens.LAYOUT_ICON_RAIL,
+          selected: false,
+          mutedWhenUnselected: false,
+          tooltip: this.tr('快速切换文档'),
+          tooltipPlacement: Placement.Right,
+          action: (): void => { this.openPalette('switcher'); }
         })
-        .accessibilityText(this.tr('命令面板'))
-        .onClick((): void => { this.openPalette('commands'); }) }
-      if (this.commandVisible('reading')) { Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-        LexiIcon({ name: 'note', iconSize: 19 })
-      }.width(LexiTokens.LAYOUT_ICON_RAIL).height(LexiTokens.LAYOUT_ICON_RAIL).padding(0).borderRadius(LexiTokens.RADIUS_SM)
-        .backgroundColor(this.pressedRailId === 'reading' ? LexiTokens.pressedBg(this.palette)
-          : (this.hoveredRailId === 'reading' ? LexiTokens.hoverBg(this.palette) : Color.Transparent))
-        .scale({ x: LexiMotion.pressScale(this.pressedRailId === 'reading'), y: LexiMotion.pressScale(this.pressedRailId === 'reading') })
-        .animation(LexiMotion.param(LexiMotion.DUR_MICRO, LexiMotion.easeOut()))
-        .onHover((hovered: boolean): void => { this.hoveredRailId = hovered ? 'reading' : (this.hoveredRailId === 'reading' ? '' : this.hoveredRailId); })
-        .onTouch((event: TouchEvent): void => {
-          if (event.type === TouchType.Down) { this.pressedRailId = 'reading'; }
-          else if (event.type === TouchType.Up || event.type === TouchType.Cancel) { if (this.pressedRailId === 'reading') { this.pressedRailId = ''; } }
+      }
+      if (this.commandVisible('commands')) {
+        LexiRailIconButton({
+          buttonId: 'workspace-command-palette',
+          iconKind: 'text',
+          glyphText: '⌘',
+          iconSize: 20,
+          buttonSize: LexiTokens.LAYOUT_ICON_RAIL,
+          selected: false,
+          tooltip: this.tr('命令面板'),
+          tooltipPlacement: Placement.Right,
+          action: (): void => { this.openPalette('commands'); }
         })
-        .accessibilityText(this.tr('切换编辑与阅读'))
-        .onClick((): void => { this.executeCommand('reading'); }) }
-      if (this.commandVisible('graph')) { this.iconButton({ iconName: 'graph', label: this.tr('笔记关联'), action: (): void => { this.showAuxiliary(2); }, selected: this.activeSection === 2 }) }
+      }
+      if (this.commandVisible('reading')) {
+        LexiRailIconButton({
+          buttonId: 'workspace-reading-toggle',
+          iconKind: 'lexi',
+          iconName: 'note',
+          iconSize: 19,
+          buttonSize: LexiTokens.LAYOUT_ICON_RAIL,
+          selected: false,
+          mutedWhenUnselected: false,
+          tooltip: this.tr('切换编辑与阅读'),
+          tooltipPlacement: Placement.Right,
+          action: (): void => { this.executeCommand('reading'); }
+        })
+      }
+      if (this.commandVisible('graph')) {
+        LexiRailIconButton({
+          buttonId: 'workspace-action-graph',
+          iconKind: 'lexi',
+          iconName: 'graph',
+          iconSize: 19,
+          buttonSize: LexiTokens.LAYOUT_ICON_RAIL,
+          selected: this.activeSection === 2,
+          mutedWhenUnselected: true,
+          tooltip: this.tr('笔记关联'),
+          tooltipPlacement: Placement.Right,
+          action: (): void => { this.showAuxiliary(2); }
+        })
+      }
       Blank()
-      this.iconButton({ iconName: 'trash', label: this.tr('回收站'),
-        action: (): void => { this.onOpenTrash(); }, selected: false })
+      LexiRailIconButton({
+        buttonId: 'workspace-action-trash',
+        iconKind: 'lexi',
+        iconName: 'trash',
+        iconSize: 19,
+        buttonSize: LexiTokens.LAYOUT_ICON_RAIL,
+        selected: false,
+        mutedWhenUnselected: true,
+        tooltip: this.tr('回收站'),
+        tooltipPlacement: Placement.Right,
+        action: (): void => { this.onOpenTrash(); }
+      })
       this.settingsGearButton()
     }
     .width(LexiTokens.LAYOUT_RAIL_WIDTH).height('100%').padding({ top: LexiTokens.SPACE_5, bottom: this.inlineContextMenus() ? 10 : 14 }).backgroundColor(this.palette.workspace_rail)
@@ -1045,31 +1102,33 @@ export struct LexiDesktopWorkspace {
         }
       }.width('100%').padding({ left: 10, right: 8 }).borderRadius(LexiTokens.RADIUS_SM).backgroundColor(this.palette.workspace_page)
         .border({ width: 0.5, color: this.palette.workspace_line }).margin({ bottom: 14 })
-      Row({ space: 6 }) {
-        Button(this.tr('今日笔记'), { buttonStyle: ButtonStyleMode.TEXTUAL }).id('workspace-daily-note').height(34).fontSize(12)
+      Row({ space: 2 }) {
+        Button(this.tr('今日笔记'), { buttonStyle: ButtonStyleMode.TEXTUAL }).id('workspace-daily-note')
+          .height(32).fontSize(11).padding({ left: 6, right: 6 })
           .onClick((): void => { this.executeCommand('daily'); })
-        Button(this.tr('模板'), { buttonStyle: ButtonStyleMode.TEXTUAL }).id('workspace-templates').height(34).fontSize(12)
+        Button(this.tr('模板'), { buttonStyle: ButtonStyleMode.TEXTUAL }).id('workspace-templates')
+          .height(32).fontSize(11).padding({ left: 6, right: 6 })
           .onClick((): void => { this.executeCommand('templates'); })
         Blank()
         Button(this.sidebarSortLabel(), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
           .id('workspace-sidebar-sort')
-          .height(30).fontSize(11).padding({ left: 8, right: 8 }).borderRadius(6)
+          .height(30).fontSize(11).padding({ left: 6, right: 6 }).borderRadius(6)
           .fontColor(this.palette.text_secondary)
           .bindMenu(this.sidebarSortMenu())
       }.width('100%').margin({ bottom: 8 })
       Scroll() {
         Row({ space: 6 }) {
-          Button(this.tr('全部笔记'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+          Button(this.tr('全部笔记'), { type: ButtonType.Normal, stateEffect: false })
             .height(30).fontSize(12).padding({ left: 10, right: 10 }).borderRadius(6)
             .fontColor(!this.favoritesOnly && !this.unconnectedOnly ? this.palette.brand_ink : this.palette.text_secondary)
             .backgroundColor(!this.favoritesOnly && !this.unconnectedOnly ? this.palette.workspace_selection : Color.Transparent)
             .onClick((): void => { this.favoritesOnly = false; this.unconnectedOnly = false; })
-          Button(this.tr('收藏'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+          Button(this.tr('收藏'), { type: ButtonType.Normal, stateEffect: false })
             .height(30).fontSize(12).padding({ left: 10, right: 10 }).borderRadius(6)
             .fontColor(this.favoritesOnly ? this.palette.brand_ink : this.palette.text_secondary)
             .backgroundColor(this.favoritesOnly ? this.palette.workspace_selection : Color.Transparent)
             .onClick((): void => { this.favoritesOnly = true; this.unconnectedOnly = false; })
-          Button(this.tr('未连接 ({0})', [this.unconnectedSidebarCount().toString()]), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+          Button(this.tr('未连接 ({0})', [this.unconnectedSidebarCount().toString()]), { type: ButtonType.Normal, stateEffect: false })
             .height(30).fontSize(12).padding({ left: 10, right: 10 }).borderRadius(6)
             .fontColor(this.unconnectedOnly ? this.palette.brand_ink : this.palette.text_secondary)
             .backgroundColor(this.unconnectedOnly ? this.palette.workspace_selection : Color.Transparent)
@@ -1259,19 +1318,29 @@ export struct LexiDesktopWorkspace {
   @Builder
   private tabStrip() {
     Row({ space: 4 }) {
-      Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-        SymbolGlyph($r('sys.symbol.list_bullet')).fontSize(17).fontColor([this.palette.text_secondary])
-      }.id('workspace-sidebar-toggle').width(34).height(34).padding(0).borderRadius(LexiTokens.RADIUS_SM)
-        .backgroundColor(this.hoveredRailId === 'sidebar-toggle' ? LexiTokens.hoverBg(this.palette) : Color.Transparent)
-        .animation(LexiMotion.param(LexiMotion.DUR_MICRO, LexiMotion.easeOut()))
-        .onHover((hovered: boolean): void => { this.hoveredRailId = hovered ? 'sidebar-toggle' : (this.hoveredRailId === 'sidebar-toggle' ? '' : this.hoveredRailId); })
-        .accessibilityText(this.tr('展开或收起知识库侧栏')).onClick((): void => { this.setSidebarOpenAnimated(!this.sidebarOpen); })
+      LexiRailIconButton({
+        buttonId: 'workspace-sidebar-toggle',
+        iconKind: 'symbol',
+        symbolRes: $r('sys.symbol.list_bullet'),
+        iconSize: 17,
+        buttonSize: 34,
+        selected: false,
+        tooltip: this.tr(this.sidebarOpen ? '收起知识库侧栏' : '展开知识库侧栏'),
+        tooltipPlacement: Placement.Bottom,
+        action: (): void => { this.setSidebarOpenAnimated(!this.sidebarOpen); }
+      })
       if (!this.showRibbon) {
-        Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-          SymbolGlyph($r('sys.symbol.gearshape')).fontSize(19).fontColor([this.palette.text_secondary])
-        }.id('workspace-settings-without-ribbon').width(34).height(34).padding(0).borderRadius(LexiTokens.RADIUS_SM)
-          .backgroundColor(Color.Transparent).accessibilityText(this.tr('设置'))
-          .onClick((): void => { this.onOpenSettings(); })
+        LexiRailIconButton({
+          buttonId: 'workspace-settings-without-ribbon',
+          iconKind: 'symbol',
+          symbolRes: $r('sys.symbol.gearshape'),
+          iconSize: 19,
+          buttonSize: 34,
+          selected: false,
+          tooltip: this.tr('设置'),
+          tooltipPlacement: Placement.Bottom,
+          action: (): void => { this.onOpenSettings(); }
+        })
       }
       Scroll(this.tabScroller) {
         Row({ space: 3 }) {
@@ -1313,15 +1382,17 @@ export struct LexiDesktopWorkspace {
         .backgroundColor(this.palette.workspace_selection)
         .border({ width: 0.5, color: this.palette.workspace_line })
         .accessibilityText(this.tr('新建内容')).bindMenu(this.createMenu())
-      Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-        Image(this.rightSidebarOpen ? $r('app.media.ic_dock_panel_shown') : $r('app.media.ic_dock_panel_hidden')).supportSvg2(true).colorFilter(this.palette.text_secondary)
-          .width(20).height(20).draggable(false).accessibilityLevel('no')
-      }.id('workspace-right-sidebar-toggle').width(34).height(34).padding(0).borderRadius(LexiTokens.RADIUS_SM)
-        .backgroundColor(this.rightSidebarOpen ? this.palette.workspace_selection : (this.hoveredRailId === 'right-toggle' ? LexiTokens.hoverBg(this.palette) : Color.Transparent))
-        .animation(LexiMotion.param(LexiMotion.DUR_MICRO, LexiMotion.easeOut()))
-        .onHover((hovered: boolean): void => { this.hoveredRailId = hovered ? 'right-toggle' : (this.hoveredRailId === 'right-toggle' ? '' : this.hoveredRailId); })
-        .accessibilityText(this.tr(this.rightSidebarOpen ? '收起右侧栏' : '展开右侧栏'))
-        .onClick((): void => { this.openRightInspector('toggle'); })
+      LexiRailIconButton({
+        buttonId: 'workspace-right-sidebar-toggle',
+        iconKind: 'media',
+        mediaRes: this.rightSidebarOpen ? $r('app.media.ic_dock_panel_shown') : $r('app.media.ic_dock_panel_hidden'),
+        iconSize: 20,
+        buttonSize: 34,
+        selected: this.rightSidebarOpen,
+        tooltip: this.tr(this.rightSidebarOpen ? '收起右侧栏' : '展开右侧栏'),
+        tooltipPlacement: Placement.Bottom,
+        action: (): void => { this.openRightInspector('toggle'); }
+      })
     }
     .width('100%').height(52 + this.topInset)
       .padding({ left: 8, right: this.windowButtonsInset > 0 ? this.windowButtonsInset + 4 : 12, top: this.topInset })

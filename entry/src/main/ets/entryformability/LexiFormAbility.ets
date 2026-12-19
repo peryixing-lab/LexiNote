@@ -8,7 +8,7 @@ class LexiFormEvent { event: string = ''; }
 
 export default class LexiFormAbility extends FormExtensionAbility {
   onAddForm(_want: Want): formBindingData.FormBindingData {
-    return formBindingData.createFormBindingData(LexiFormService.read(this.context));
+    return LexiFormService.bindingData(LexiFormService.read(this.context));
   }
 
   onUpdateForm(formId: string): void {
@@ -30,4 +30,8 @@ export default class LexiFormAbility extends FormExtensionAbility {
   }
 
   onAcquireFormState(_want: Want): formInfo.FormState { return formInfo.FormState.READY; }
+
+  onStop(): void {
+    LexiFormService.releaseSyncImages();
+  }
 }

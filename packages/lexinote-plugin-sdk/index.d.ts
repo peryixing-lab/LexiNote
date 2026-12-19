@@ -109,7 +109,8 @@ export type CoreEventName =
   | 'editor.changed'
   | 'workspace.active-file-changed'
   | 'metadata.resolved'
-  | 'plugin.state-changed';
+  | 'plugin.state-changed'
+  | 'ai.stream';
 
 export interface CoreEventPayload {
   type?: string;
@@ -259,6 +260,7 @@ export interface PluginContext {
     write(input: FileInput, content: string): Promise<FileRef>;
     rename(input: FileInput, newPath: string): Promise<FileRef>;
     delete(input: FileInput): Promise<null>;
+    semanticSearch(query: string, limit?: number): Promise<SemanticSearchHit[]>;
   };
   readonly metadata: {
     get(input: FileInput): Promise<MetadataSnapshot>;
@@ -323,6 +325,10 @@ export interface PluginContext {
     /** Binds/updates the model service. An empty `apiKey` keeps the stored one. */
     configure(patch: AiConfigPatch): Promise<AiStatus>;
     chat(request: AiChatRequest): Promise<AiReply>;
+    /** Streaming inference over host-pushed `ai.stream` events; falls back to `chat()` on older hosts. */
+    chatStream(request: AiChatStreamRequest, onChunk?: (chunk: AiStreamChunk) => void): Promise<AiReply>;
+    /** Aborts an in-flight `chatStream` request on the host. */
+    cancel(streamId: string): Promise<AiCancelResult>;
   };
   /** Plugins may declare a DOM surface shown by the workspace sidebar. */
   readonly views: {
@@ -334,6 +340,24 @@ export interface PluginContext {
   log(level: 'debug' | 'info' | 'warn' | 'error' | string, message: string): void;
 }
 
+export type AiReasoningEffort = 'off' | 'low' | 'medium' | 'high';
+
+export interface AiImageAttachment {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' | string;
+  data: string;
+  name?: string;
+}
+
+export interface SemanticSearchHit {
+  fileId: string;
+  path: string;
+  title: string;
+  score: number;
+  snippet: string;
+  tags: string[];
+  engine: string;
+}
+
 export interface AiToolCall {
   id: string;
   name: string;
@@ -343,6 +367,7 @@ export interface AiToolCall {
 export interface AiMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  images?: AiImageAttachment[];
   toolCalls?: AiToolCall[];
   toolCallId?: string;
   toolName?: string;
@@ -360,6 +385,28 @@ export interface AiChatRequest {
   tools?: AiToolDefinition[];
   maxTokens?: number;
   temperature?: number;
+  reasoningEffort?: AiReasoningEffort;
+}
+
+export interface AiStreamChunk {
+  streamId: string;
+  kind: 'text' | 'reasoning' | 'tool_call' | 'usage' | 'done' | 'error' | string;
+  text?: string;
+  reasoning?: string;
+  toolCall?: { index?: number; id?: string; name?: string; argumentsDelta?: string };
+  usage?: { inputTokens: number; outputTokens: number };
+  finishReason?: string;
+  error?: string;
+}
+
+export interface AiChatStreamRequest extends AiChatRequest {
+  streamId?: string;
+  onChunk?: (chunk: AiStreamChunk) => void;
+}
+
+export interface AiCancelResult {
+  cancelled: boolean;
+  streamId: string;
 }
 
 export interface AiReply {

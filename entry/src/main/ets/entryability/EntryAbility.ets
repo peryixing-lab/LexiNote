@@ -9,6 +9,7 @@ import { LexiContinuationSession } from '../core/LexiContinuationSession';
 import { LexiContinuationData } from '../core/LexiContinuationData';
 import { LexiNativeLaunch } from '../core/LexiNativeLaunch';
 import { LexiOfflineSpeech } from '../core/LexiOfflineSpeech';
+import { LexiNoteSpeech } from '../core/LexiNoteSpeech';
 import { LexiShareCapture } from '../core/LexiShareCapture';
 import { LexiShareService } from '../core/LexiShareService';
 import { LexiStorageService } from '../core/LexiStorageService';
@@ -23,6 +24,7 @@ export default class EntryAbility extends UIAbility {
   private avoidListening: boolean = false;
   private sizeListening: boolean = false;
   private titleButtonsListening: boolean = false;
+  private windowEventListening: boolean = false;
   private titleIntegrated: boolean = false;
   private chromeUnavailable: boolean = false;
   private originalDecorVisible: boolean = true;
@@ -40,6 +42,8 @@ export default class EntryAbility extends UIAbility {
       this.updatePcTitleBar();
       this.updateInsets();
     };
+  private readonly windowEventListener: (event: window.WindowEventType) => void =
+    (event: window.WindowEventType): void => { this.handleWindowEvent(event); };
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     AppStorage.setOrCreate('lexiColorMode', this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ? 1 : 0);
@@ -58,12 +62,14 @@ export default class EntryAbility extends UIAbility {
   onBackground(): void {
     AppStorage.setOrCreate<boolean>('lexiAbilityForeground', false);
     LexiOfflineSpeech.interruptAll();
+    LexiNoteSpeech.onWindowBackground('EntryAbility');
     LexiShareService.unregisterWindow('EntryAbility');
     LexiStorageService.flushRegisteredDrafts().catch((): void => {});
   }
 
   onForeground(): void {
     AppStorage.setOrCreate<boolean>('lexiAbilityForeground', true);
+    LexiNoteSpeech.onWindowForeground('EntryAbility');
     LexiShareService.registerWindow('EntryAbility', this.context, this.mainWindow);
     // Share/Form extensions may have saved while this process was in the background.
     AppStorage.setOrCreate<number>('lexiWorkspaceRevision', (AppStorage.get<number>('lexiWorkspaceRevision') || 0) + 1);
@@ -134,6 +140,7 @@ export default class EntryAbility extends UIAbility {
       } catch {
         this.sizeListening = false;
       }
+      this.registerWindowEvent();
       this.updateBars(this.context.config);
       LexiShareService.registerWindow('EntryAbility', this.context, this.mainWindow);
       if (this.pendingContinuation) {
@@ -141,6 +148,29 @@ export default class EntryAbility extends UIAbility {
         try { LexiContinuationSession.publishIncoming(raw); } catch { hilog.warn(DOMAIN, 'LexiNote', 'Continuation draft could not be staged'); }
       }
     });
+  }
+
+  private registerWindowEvent(): void {
+    if (!this.mainWindow) { return; }
+    try {
+      this.mainWindow.on('windowEvent', this.windowEventListener);
+      this.windowEventListening = true;
+    } catch {
+      this.windowEventListening = false;
+      hilog.warn(DOMAIN, 'LexiNote', 'Window focus events unavailable');
+    }
+  }
+
+  private handleWindowEvent(event: window.WindowEventType): void {
+    if (event === window.WindowEventType.WINDOW_ACTIVE) {
+      // Re-bind the active window so Knock Share targets the document in front.
+      LexiShareService.registerWindow('EntryAbility', this.context, this.mainWindow);
+      return;
+    }
+    if (event === window.WindowEventType.WINDOW_INACTIVE) {
+      // Window blur is the earliest safe point to persist multi-window edits.
+      LexiStorageService.flushRegisteredDrafts().catch((): void => {});
+    }
   }
 
   onConfigurationUpdate(configuration: Configuration): void {
@@ -262,6 +292,7 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     LexiStorageService.flushRegisteredDrafts().catch((): void => {});
+    LexiNoteSpeech.onWindowBackground('EntryAbility');
     LexiTheme.bindWindow(undefined);
     LexiInterfaceSettings.detachStage();
     LexiShareService.unregisterWindow('EntryAbility');
@@ -274,8 +305,12 @@ export default class EntryAbility extends UIAbility {
     if (this.mainWindow && this.sizeListening) {
       try { this.mainWindow.off('windowSizeChange', this.sizeListener); } catch {}
     }
+    if (this.mainWindow && this.windowEventListening) {
+      try { this.mainWindow.off('windowEvent', this.windowEventListener); } catch {}
+    }
     this.avoidListening = false;
     this.sizeListening = false;
+    this.windowEventListening = false;
     this.mainWindow = undefined;
   }
 }

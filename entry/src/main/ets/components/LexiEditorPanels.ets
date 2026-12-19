@@ -11,6 +11,9 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { LexiCodeHighlight, LexiCodeToken } from '../core/LexiCodeHighlight';
 import { LexiCodeTools } from '../core/LexiCodeTools';
+import { LexiLinkActions } from '../core/LexiLinkActions';
+import { LexiMermaidSvg } from '../core/LexiMermaidSvg';
+import { LexiMermaidView } from './LexiMermaidView';
 import { LexiMathView } from './LexiMathView';
 
 @Component
@@ -262,13 +265,8 @@ struct LexiPreviewInlineText {
         this.onOpenTarget(segment.target.replace(/\.md(?=#|$)/i, '')); return;
       }
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      context.startAbility({
-        action: 'ohos.want.action.viewData',
-        entities: ['entity.system.browsable'],
-        uri: segment.target
-      }).catch((): void => {
-        context.startAbility({ action: 'ohos.want.action.viewData', uri: segment.target })
-          .catch((): void => { this.getUIContext().getPromptAction().showToast({ message: '无法打开此链接' }); });
+      LexiLinkActions.openExternal(context, segment.target).catch((): void => {
+        this.getUIContext().getPromptAction().showToast({ message: '无法打开此链接' });
       });
     }
   }
@@ -299,10 +297,10 @@ struct LexiPreviewInlineText {
         Text() {
           ForEach(this.segments(), (segment: LexiMarkdownInlineSpan) => {
             Span(segment.text)
-              .fontWeight(this.strong || segment.kind === 'bold' ? FontWeight.Bold : FontWeight.Regular)
+              .fontWeight(this.strong || segment.kind === 'bold' || segment.kind === 'footnote' ? FontWeight.Bold : FontWeight.Regular)
               .fontStyle(segment.kind === 'italic' ? FontStyle.Italic : FontStyle.Normal)
               .fontFamily(this.raw || segment.kind === 'code' ? 'monospace' : 'HarmonyOS Sans')
-              .fontColor(segment.kind === 'link' || segment.kind === 'url' ? this.noteAccent : this.muted || this.checked ? this.palette.text_secondary : this.palette.text_primary)
+              .fontColor(segment.kind === 'link' || segment.kind === 'url' || segment.kind === 'footnote' ? this.noteAccent : this.muted || this.checked ? this.palette.text_secondary : this.palette.text_primary)
               .textBackgroundStyle({ color: segment.kind === 'highlight' ? this.highlightColor(segment) : segment.kind === 'code' ? this.palette.soft_surface : Color.Transparent, radius: 3 })
               .decoration({ type: segment.kind === 'strike' || this.checked ? TextDecorationType.LineThrough : segment.kind === 'link' || segment.kind === 'url' ? TextDecorationType.Underline : TextDecorationType.None })
               .onClick((): void => { this.activate(segment); })
@@ -496,6 +494,7 @@ export struct LexiMarkdownPreview {
               if (this.imageSource(block) && !this.failedImages.includes(this.imageSource(block))) {
                 Image(this.imageSource(block))
                   .width('100%').constraintSize({ maxHeight: 420 }).objectFit(ImageFit.Contain)
+                  .autoResize(true)
                   .borderRadius(10).accessibilityText(block.text || '笔记图片')
                   .onError((): void => {
                     this.failedImages = this.failedImages.concat(this.imageSource(block));
@@ -581,9 +580,38 @@ export struct LexiMarkdownPreview {
             }.width('100%').padding(LexiTokens.SPACE_5).backgroundColor(LexiTokens.calloutBg(this.palette))
               .border({ width: 1, color: LexiTokens.calloutBorder(this.palette) }).borderRadius(LexiTokens.RADIUS_MD)
               .alignItems(HorizontalAlign.Start)
+          } else if (block.kind === 'footnote-def') {
+            Row({ space: 8 }) {
+              Text(`[^${block.meta}]`)
+                .fontSize(11)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.noteAccent)
+                .padding({ top: 3 })
+              Column() {
+                LexiPreviewInlineText({ sourceText: block.text, textSize: 13, textLeading: 21, muted: true,
+                  onOpenTarget: this.onOpenTarget,
+                  onEditText: (): void => { if (this.editable) { this.onEditBlock(block.lineIndex); } },
+                  onInteractiveAction: (): void => { this.lastInteractiveAt = Date.now(); } })
+              }.layoutWeight(1)
+            }.width('100%').padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .backgroundColor(this.palette.soft_surface).borderRadius(8).alignItems(VerticalAlign.Top)
           } else if (block.kind === 'code' || block.kind === 'formula') {
             Column({ space: 8 }) {
-              if (block.kind === 'code') {
+              if (block.kind === 'code' && LexiMermaidSvg.isMermaidLanguage(block.meta)) {
+                Column({ space: 8 }) {
+                  Row({ space: 8 }) {
+                    Text('MERMAID 图表')
+                      .fontSize(11)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(this.palette.brand)
+                      .layoutWeight(1)
+                    Button('复制源码', { buttonStyle: ButtonStyleMode.TEXTUAL })
+                      .height(24).fontSize(11).fontColor(this.palette.text_secondary)
+                      .onClick((): void => { this.lastInteractiveAt = Date.now(); this.copyCode(block); })
+                  }.width('100%')
+                  LexiMermaidView({ code: block.text })
+                }.width('100%')
+              } else if (block.kind === 'code') {
                 LexiPreviewCodeBlock({ codeSource: block.text, fencedLanguage: block.meta,
                   onCopyCode: (): void => { this.lastInteractiveAt = Date.now(); this.copyCode(block); },
                   onEditCode: (): void => {

@@ -1,7 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const harnessDir = process.env.LEXINOTE_HARNESS_DIR || path.resolve(__dirname, '../../../lexinote-Harness');
+const harnessDir = process.env.LEXINOTE_HARNESS_DIR || path.resolve(__dirname, '../../../plugins/harness');
 const { serviceName } = require(path.join(harnessDir, 'src/providers.js'));
 for (const [baseUrl, expected] of [
   ['https://api.deepseek.com/v1', 'DeepSeek'],

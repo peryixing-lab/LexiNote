@@ -1,9 +1,11 @@
 import { http } from '@kit.NetworkKit';
+import { util } from '@kit.ArkTS';
 import { LexiStorageService } from '../../core/LexiStorageService';
 import { PluginErrorCode, PluginErrors } from '../model/PluginErrors';
-import { PluginAiChatParams, PluginAiConfigureParams } from '../model/PluginContracts';
+import { PluginAiCancelParams, PluginAiChatParams, PluginAiConfigureParams } from '../model/PluginContracts';
 import { PluginLimits } from '../model/PluginModels';
 import { PluginAiQuota, PluginAiBalance } from './PluginAiQuota';
+import { PluginSecretVault } from './PluginSecretVault';
 
 /**
  * Host-brokered model inference for plugins (capability `ai.inference`).
@@ -153,14 +155,329 @@ class PluginAiKeyCheck {
   reason: string = '';
 }
 
+class PluginAiActiveStream {
+  pluginId: string = '';
+  streamId: string = '';
+  request: http.HttpRequest | undefined = undefined;
+  cancelled: boolean = false;
+}
+
+class PluginAiStreamToolSlot {
+  index: number = 0;
+  id: string = '';
+  name: string = '';
+  argumentsText: string = '';
+}
+
+export class PluginAiStreamAccumulator {
+  private anthropic: boolean = false;
+  private streamId: string = '';
+  private reply: PluginAiReply = new PluginAiReply();
+  private lineBuffer: string = '';
+  private currentEvent: string = '';
+  private toolSlots: Map<number, PluginAiStreamToolSlot> = new Map<number, PluginAiStreamToolSlot>();
+  private blockTypes: Map<number, string> = new Map<number, string>();
+  private sseEventCount: number = 0;
+  private rawFallback: string = '';
+  private doneEmitted: boolean = false;
+
+  constructor(anthropic: boolean, model: string, streamId: string) {
+    this.anthropic = anthropic;
+    this.streamId = streamId;
+    this.reply.model = model;
+  }
+
+  hasSseEvents(): boolean {
+    return this.sseEventCount > 0;
+  }
+
+  rawText(): string {
+    return this.rawFallback;
+  }
+
+  feedText(chunk: string, onEvent: (eventJson: string) => void): void {
+    if (!chunk || chunk.length === 0) { return; }
+    if (this.rawFallback.length < 262144) {
+      this.rawFallback += chunk.substring(0, 262144 - this.rawFallback.length);
+    }
+    this.lineBuffer += chunk;
+    let newlineIndex = this.lineBuffer.indexOf('\n');
+    while (newlineIndex >= 0) {
+      const rawLine = this.lineBuffer.substring(0, newlineIndex).replace(/\r$/, '');
+      this.lineBuffer = this.lineBuffer.substring(newlineIndex + 1);
+      this.processLine(rawLine, onEvent);
+      newlineIndex = this.lineBuffer.indexOf('\n');
+    }
+  }
+
+  finish(onEvent: (eventJson: string) => void): PluginAiReply {
+    if (this.lineBuffer.trim().length > 0) {
+      this.processLine(this.lineBuffer.replace(/\r$/, ''), onEvent);
+      this.lineBuffer = '';
+    }
+    const indices = Array.from(this.toolSlots.keys()).sort((a: number, b: number): number => a - b);
+    for (let i = 0; i < indices.length; i++) {
+      const slot = this.toolSlots.get(indices[i]);
+      if (!slot || slot.name.length === 0) { continue; }
+      const call = new PluginAiToolCall();
+      call.id = slot.id.length > 0 ? slot.id : `call_${i}`;
+      call.name = slot.name;
+      call.arguments = slot.argumentsText.length > 0 ? slot.argumentsText : '{}';
+      this.reply.toolCalls.push(call);
+    }
+    if (this.sseEventCount > 0 && !this.doneEmitted) {
+      this.doneEmitted = true;
+      this.emit(onEvent, 'done', { 'finishReason': this.reply.finishReason });
+    }
+    return this.reply;
+  }
+
+  private emit(onEvent: (eventJson: string) => void, kind: string, fields: Record<string, Object>): void {
+    const payload: Record<string, Object> = {
+      'streamId': this.streamId,
+      'kind': kind
+    };
+    const keys = Object.keys(fields);
+    for (let i = 0; i < keys.length; i++) {
+      payload[keys[i]] = fields[keys[i]];
+    }
+    try {
+      onEvent(JSON.stringify(payload));
+    } catch (_error) {
+      // Streaming UI hook errors must not abort the stream.
+    }
+  }
+
+  private processLine(line: string, onEvent: (eventJson: string) => void): void {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) {
+      this.currentEvent = '';
+      return;
+    }
+    if (trimmed.startsWith(':')) {
+      return;
+    }
+    if (trimmed.startsWith('event:')) {
+      this.currentEvent = trimmed.substring(6).trim();
+      return;
+    }
+    if (!trimmed.startsWith('data:')) {
+      return;
+    }
+    const dataText = trimmed.substring(5).trim();
+    if (dataText.length === 0) { return; }
+    this.sseEventCount += 1;
+    if (dataText === '[DONE]') {
+      if (!this.doneEmitted) {
+        this.doneEmitted = true;
+        this.emit(onEvent, 'done', { 'finishReason': this.reply.finishReason });
+      }
+      return;
+    }
+    let parsed: Record<string, Object>;
+    try {
+      parsed = JSON.parse(dataText) as Record<string, Object>;
+    } catch (_error) {
+      return;
+    }
+    if (this.anthropic) {
+      this.applyAnthropicEvent(parsed, onEvent);
+    } else {
+      this.applyOpenAiEvent(parsed, onEvent);
+    }
+  }
+
+  private applyOpenAiEvent(parsed: Record<string, Object>, onEvent: (eventJson: string) => void): void {
+    if (typeof parsed['model'] === 'string' && (parsed['model'] as string).length > 0) {
+      this.reply.model = parsed['model'] as string;
+    }
+    const usage = parsed['usage'] as Record<string, Object> | undefined;
+    if (usage) {
+      if (typeof usage['prompt_tokens'] === 'number') {
+        this.reply.usage.inputTokens = usage['prompt_tokens'] as number;
+      }
+      if (typeof usage['completion_tokens'] === 'number') {
+        this.reply.usage.outputTokens = usage['completion_tokens'] as number;
+      }
+      const usageObj: Record<string, Object> = {
+        'inputTokens': this.reply.usage.inputTokens,
+        'outputTokens': this.reply.usage.outputTokens
+      };
+      this.emit(onEvent, 'usage', { 'usage': usageObj });
+    }
+    const choices = parsed['choices'] as Record<string, Object>[] | undefined;
+    if (!Array.isArray(choices) || choices.length === 0) { return; }
+    const choice = choices[0];
+    const delta = choice['delta'] as Record<string, Object> | undefined;
+    if (delta) {
+      const reasoning = typeof delta['reasoning_content'] === 'string'
+        ? (delta['reasoning_content'] as string)
+        : (typeof delta['reasoning'] === 'string' ? (delta['reasoning'] as string) : '');
+      if (reasoning.length > 0) {
+        this.reply.reasoning += reasoning;
+        this.emit(onEvent, 'reasoning', { 'reasoning': reasoning });
+      }
+      if (typeof delta['content'] === 'string' && (delta['content'] as string).length > 0) {
+        const piece = delta['content'] as string;
+        this.reply.text += piece;
+        this.emit(onEvent, 'text', { 'text': piece });
+      }
+      const calls = delta['tool_calls'] as Record<string, Object>[] | undefined;
+      if (Array.isArray(calls)) {
+        for (let i = 0; i < calls.length; i++) {
+          const item = calls[i];
+          const idx = typeof item['index'] === 'number' ? (item['index'] as number) : i;
+          let slot = this.toolSlots.get(idx);
+          if (!slot) {
+            slot = new PluginAiStreamToolSlot();
+            slot.index = idx;
+            this.toolSlots.set(idx, slot);
+          }
+          if (typeof item['id'] === 'string' && (item['id'] as string).length > 0) {
+            slot.id = item['id'] as string;
+          }
+          const fn = item['function'] as Record<string, Object> | undefined;
+          let argDelta = '';
+          if (fn) {
+            if (typeof fn['name'] === 'string' && (fn['name'] as string).length > 0) {
+              slot.name = fn['name'] as string;
+            }
+            if (typeof fn['arguments'] === 'string' && (fn['arguments'] as string).length > 0) {
+              argDelta = fn['arguments'] as string;
+              slot.argumentsText += argDelta;
+            }
+          }
+          const callObj: Record<string, Object> = {
+            'index': slot.index,
+            'id': slot.id,
+            'name': slot.name,
+            'argumentsDelta': argDelta
+          };
+          this.emit(onEvent, 'tool_call', { 'toolCall': callObj });
+        }
+      }
+    }
+    const finish = choice['finish_reason'];
+    if (typeof finish === 'string' && finish.length > 0) {
+      this.reply.finishReason = finish === 'length' ? 'max-tokens' : finish;
+    }
+  }
+
+  private applyAnthropicEvent(parsed: Record<string, Object>, onEvent: (eventJson: string) => void): void {
+    const eventType = typeof parsed['type'] === 'string' ? (parsed['type'] as string) : this.currentEvent;
+    if (eventType === 'message_start') {
+      const msg = parsed['message'] as Record<string, Object> | undefined;
+      if (msg) {
+        if (typeof msg['model'] === 'string' && (msg['model'] as string).length > 0) {
+          this.reply.model = msg['model'] as string;
+        }
+        const usage = msg['usage'] as Record<string, Object> | undefined;
+        if (usage && typeof usage['input_tokens'] === 'number') {
+          this.reply.usage.inputTokens = usage['input_tokens'] as number;
+        }
+      }
+      return;
+    }
+    if (eventType === 'content_block_start') {
+      const idx = typeof parsed['index'] === 'number' ? (parsed['index'] as number) : 0;
+      const block = parsed['content_block'] as Record<string, Object> | undefined;
+      if (!block) { return; }
+      const bType = typeof block['type'] === 'string' ? (block['type'] as string) : '';
+      this.blockTypes.set(idx, bType);
+      if (bType === 'tool_use') {
+        const slot = new PluginAiStreamToolSlot();
+        slot.index = idx;
+        slot.id = typeof block['id'] === 'string' ? (block['id'] as string) : `toolu_${idx}`;
+        slot.name = typeof block['name'] === 'string' ? (block['name'] as string) : '';
+        this.toolSlots.set(idx, slot);
+        const startCallObj: Record<string, Object> = {
+          'index': idx,
+          'id': slot.id,
+          'name': slot.name,
+          'argumentsDelta': ''
+        };
+        this.emit(onEvent, 'tool_call', { 'toolCall': startCallObj });
+      }
+      return;
+    }
+    if (eventType === 'content_block_delta') {
+      const idx = typeof parsed['index'] === 'number' ? (parsed['index'] as number) : 0;
+      const delta = parsed['delta'] as Record<string, Object> | undefined;
+      if (!delta) { return; }
+      const dType = typeof delta['type'] === 'string' ? (delta['type'] as string) : '';
+      if (dType === 'text_delta' && typeof delta['text'] === 'string') {
+        const piece = delta['text'] as string;
+        this.reply.text += piece;
+        this.emit(onEvent, 'text', { 'text': piece });
+      } else if (dType === 'thinking_delta' && typeof delta['thinking'] === 'string') {
+        const piece = delta['thinking'] as string;
+        this.reply.reasoning += piece;
+        this.emit(onEvent, 'reasoning', { 'reasoning': piece });
+      } else if (dType === 'input_json_delta' && typeof delta['partial_json'] === 'string') {
+        const piece = delta['partial_json'] as string;
+        let slot = this.toolSlots.get(idx);
+        if (!slot) {
+          slot = new PluginAiStreamToolSlot();
+          slot.index = idx;
+          this.toolSlots.set(idx, slot);
+        }
+        slot.argumentsText += piece;
+        const deltaCallObj: Record<string, Object> = {
+          'index': idx,
+          'id': slot.id,
+          'name': slot.name,
+          'argumentsDelta': piece
+        };
+        this.emit(onEvent, 'tool_call', { 'toolCall': deltaCallObj });
+      }
+      return;
+    }
+    if (eventType === 'message_delta') {
+      const delta = parsed['delta'] as Record<string, Object> | undefined;
+      if (delta && typeof delta['stop_reason'] === 'string') {
+        const stop = delta['stop_reason'] as string;
+        this.reply.finishReason = stop === 'tool_use' ? 'tool_calls' : (stop === 'max_tokens' ? 'max-tokens' : stop);
+      }
+      const usage = parsed['usage'] as Record<string, Object> | undefined;
+      if (usage && typeof usage['output_tokens'] === 'number') {
+        this.reply.usage.outputTokens = usage['output_tokens'] as number;
+        const usageObj: Record<string, Object> = {
+          'inputTokens': this.reply.usage.inputTokens,
+          'outputTokens': this.reply.usage.outputTokens
+        };
+        this.emit(onEvent, 'usage', { 'usage': usageObj });
+      }
+      return;
+    }
+    if (eventType === 'message_stop') {
+      if (!this.doneEmitted) {
+        this.doneEmitted = true;
+        this.emit(onEvent, 'done', { 'finishReason': this.reply.finishReason });
+      }
+      return;
+    }
+    if (eventType === 'error') {
+      const errObj = parsed['error'] as Record<string, Object> | undefined;
+      const msg = errObj && typeof errObj['message'] === 'string' ? (errObj['message'] as string) : '模型流式响应异常';
+      this.emit(onEvent, 'error', { 'error': msg });
+    }
+  }
+}
+
 export class PluginAiService {
-  private static balanceCache: Map<string, PluginAiBalance> = new Map();
-  private static envOverrides: Map<string, string> = new Map();
+  private static balanceCache: Map<string, PluginAiBalance> = new Map<string, PluginAiBalance>();
+  private static envOverrides: Map<string, string> = new Map<string, string>();
+  private static activeStreams: Map<string, PluginAiActiveStream> = new Map<string, PluginAiActiveStream>();
 
   /** Test hook: forget in-memory caches. Stored secrets are untouched. */
   static resetForTests(): void {
-    PluginAiService.balanceCache = new Map();
-    PluginAiService.envOverrides = new Map();
+    PluginAiService.balanceCache = new Map<string, PluginAiBalance>();
+    PluginAiService.envOverrides = new Map<string, string>();
+    PluginAiService.activeStreams.forEach((entry: PluginAiActiveStream): void => {
+      entry.cancelled = true;
+      try { entry.request?.destroy(); } catch (_error) { /* ignore */ }
+    });
+    PluginAiService.activeStreams = new Map<string, PluginAiActiveStream>();
   }
 
   /** Test hook: inject virtual env vars for testing `env` credential source resolution. */
@@ -182,15 +499,21 @@ export class PluginAiService {
 
   private static async getSecret(pluginId: string, profileId: string): Promise<string> {
     const slotKey = PluginAiService.secretKey(pluginId, profileId);
+    const vaultHit = PluginSecretVault.get(slotKey);
+    if (vaultHit.found && vaultHit.value.length > 0) {
+      return vaultHit.value;
+    }
     const stored = await LexiStorageService.getPluginSecret(slotKey);
     if (stored.length > 0) {
+      if (vaultHit.available && PluginSecretVault.set(slotKey, stored)) {
+        await LexiStorageService.deletePluginSecret(slotKey);
+      }
       return stored;
     }
     // Migrate legacy plaintext slot if present in general settings Preferences
     const legacy = await LexiStorageService.getSetting(slotKey, '');
     if (legacy.length > 0) {
-      await LexiStorageService.setPluginSecret(slotKey, legacy);
-      await LexiStorageService.deleteSetting(slotKey);
+      await PluginAiService.setSecret(pluginId, profileId, legacy);
       return legacy;
     }
     return '';
@@ -199,6 +522,9 @@ export class PluginAiService {
   private static async setSecret(pluginId: string, profileId: string, value: string): Promise<void> {
     const slotKey = PluginAiService.secretKey(pluginId, profileId);
     if (value.length === 0) {
+      PluginSecretVault.remove(slotKey);
+      await LexiStorageService.deletePluginSecret(slotKey);
+    } else if (PluginSecretVault.set(slotKey, value)) {
       await LexiStorageService.deletePluginSecret(slotKey);
     } else {
       await LexiStorageService.setPluginSecret(slotKey, value);
@@ -1095,10 +1421,10 @@ export class PluginAiService {
     return PluginAiService.redact(raw.substring(0, 300), key);
   }
 
-  private static chatHeaders(profile: PluginAiProfile, key: string): Record<string, string> {
+  private static chatHeaders(profile: PluginAiProfile, key: string, streaming: boolean = false): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'Accept': 'application/json',
+      'Accept': streaming ? 'text/event-stream, application/json' : 'application/json',
       'User-Agent': USER_AGENT
     };
     if (PluginAiService.isAnthropic(profile)) {
@@ -1201,6 +1527,131 @@ export class PluginAiService {
     return PluginAiService.chatFor(DEFAULT_PLUGIN_ID, paramsJson);
   }
 
+  private static streamKey(pluginId: string, streamId: string): string {
+    return `${pluginId}:${streamId}`;
+  }
+
+  /** Aborts an in-flight streaming model request for one plugin. */
+  static cancelFor(pluginId: string, paramsJson: string): string {
+    const params = PluginAiCancelParams.from(paramsJson);
+    const streamId = params.streamId;
+    if (streamId.length === 0) {
+      return JSON.stringify({ 'cancelled': false, 'streamId': '' });
+    }
+    const key = PluginAiService.streamKey(pluginId, streamId);
+    const active = PluginAiService.activeStreams.get(key);
+    if (!active) {
+      return JSON.stringify({ 'cancelled': false, 'streamId': streamId });
+    }
+    active.cancelled = true;
+    try { active.request?.destroy(); } catch (_error) { /* ignore */ }
+    return JSON.stringify({ 'cancelled': true, 'streamId': streamId });
+  }
+
+  /** Aborts all active streaming requests owned by one plugin (used on disable/unload). */
+  static cancelAllFor(pluginId: string): number {
+    let count = 0;
+    const keys = Array.from(PluginAiService.activeStreams.keys());
+    for (let i = 0; i < keys.length; i++) {
+      const entry = PluginAiService.activeStreams.get(keys[i]);
+      if (!entry || entry.pluginId !== pluginId) { continue; }
+      entry.cancelled = true;
+      try { entry.request?.destroy(); } catch (_error) { /* ignore */ }
+      count += 1;
+    }
+    return count;
+  }
+
+  /** Runs one streaming model turn via SSE, pushing chunk events through `onEvent`. */
+  static async chatStreamFor(pluginId: string, paramsJson: string, onEvent: (eventJson: string) => void): Promise<string> {
+    const params = PluginAiChatParams.from(paramsJson);
+    if (params.messages.length === 0) {
+      throw PluginErrors.raise(PluginErrorCode.INVALID_ARGUMENT, 'ai.chatStream 需要至少一条消息');
+    }
+    if (params.messages.length > PluginLimits.MAX_AI_MESSAGES) {
+      throw PluginErrors.raise(PluginErrorCode.RATE_LIMITED, `单次对话最多 ${PluginLimits.MAX_AI_MESSAGES} 条消息`);
+    }
+    if (params.tools.length > PluginLimits.MAX_AI_TOOLS) {
+      throw PluginErrors.raise(PluginErrorCode.RATE_LIMITED, `单次对话最多 ${PluginLimits.MAX_AI_TOOLS} 个工具`);
+    }
+    const streamId = params.streamId.length > 0 ? params.streamId : `s_${Date.now()}`;
+    const active = await PluginAiService.resolveActive(pluginId);
+    PluginAiService.normalizeBaseUrl(active.profile.baseUrl, false);
+    const anthropic = PluginAiService.isAnthropic(active.profile);
+    const headers = PluginAiService.chatHeaders(active.profile, active.key, true);
+    const endpoint = PluginAiService.endpointUrl(active.profile);
+    const body = PluginAiService.buildBody(active.profile, params, true);
+
+    const request = http.createHttp();
+    const handle = new PluginAiActiveStream();
+    handle.pluginId = pluginId;
+    handle.streamId = streamId;
+    handle.request = request;
+    const key = PluginAiService.streamKey(pluginId, streamId);
+    PluginAiService.activeStreams.set(key, handle);
+
+    const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+    const accumulator = new PluginAiStreamAccumulator(anthropic, active.profile.model, streamId);
+    const onDataReceive = (chunk: ArrayBuffer): void => {
+      if (handle.cancelled || !chunk || chunk.byteLength === 0) { return; }
+      const text = decoder.decodeToString(new Uint8Array(chunk), { stream: true });
+      accumulator.feedText(text, onEvent);
+    };
+
+    try {
+      request.on('dataReceive', onDataReceive);
+      const code = await request.requestInStream(endpoint, {
+        method: http.RequestMethod.POST,
+        header: headers,
+        extraData: body,
+        connectTimeout: 20000,
+        readTimeout: 120000,
+        usingCache: false
+      });
+      const tail = decoder.decodeToString(new Uint8Array(0), { stream: false });
+      if (tail.length > 0) {
+        accumulator.feedText(tail, onEvent);
+      }
+      if (handle.cancelled) {
+        throw PluginErrors.raise(PluginErrorCode.CANCELLED, '已停止生成');
+      }
+      if (code < 200 || code >= 300) {
+        throw PluginErrors.raise(PluginErrorCode.MODEL_UNAVAILABLE,
+          `模型接口返回 HTTP ${code}：${PluginAiService.errorDetail(accumulator.rawText(), active.key)}`);
+      }
+      if (!accumulator.hasSseEvents() && accumulator.rawText().trim().length > 0) {
+        const fallbackReply = anthropic
+          ? PluginAiService.parseAnthropic(accumulator.rawText(), active.profile)
+          : PluginAiService.parseOpenAi(accumulator.rawText(), active.profile);
+        if (fallbackReply.reasoning.length > 0) {
+          onEvent(JSON.stringify({ 'streamId': streamId, 'kind': 'reasoning', 'reasoning': fallbackReply.reasoning }));
+        }
+        if (fallbackReply.text.length > 0) {
+          onEvent(JSON.stringify({ 'streamId': streamId, 'kind': 'text', 'text': fallbackReply.text }));
+        }
+        onEvent(JSON.stringify({ 'streamId': streamId, 'kind': 'done', 'finishReason': fallbackReply.finishReason }));
+        return JSON.stringify(fallbackReply);
+      }
+      const reply = accumulator.finish(onEvent);
+      return JSON.stringify(reply);
+    } catch (error) {
+      if (handle.cancelled) {
+        throw PluginErrors.raise(PluginErrorCode.CANCELLED, '已停止生成');
+      }
+      const code = PluginErrors.codeOf(error);
+      const message = PluginAiService.redact(PluginErrors.messageOf(error), active.key);
+      if (code !== PluginErrorCode.UNKNOWN) {
+        throw PluginErrors.raise(code, message);
+      }
+      throw PluginErrors.raise(PluginErrorCode.MODEL_UNAVAILABLE,
+        `流式访问模型服务失败：${PluginAiService.redact(PluginErrors.rawOf(error), active.key)}`);
+    } finally {
+      PluginAiService.activeStreams.delete(key);
+      try { request.off('dataReceive'); } catch (_error) { /* ignore */ }
+      try { request.destroy(); } catch (_error) { /* teardown must not throw */ }
+    }
+  }
+
   private static emptySchema(): Record<string, Object> {
     const properties: Record<string, Object> = {};
     const required: string[] = [];
@@ -1248,6 +1699,36 @@ export class PluginAiService {
     return calls;
   }
 
+  private static extractImages(message: Record<string, Object>): Record<string, string>[] {
+    const raw = message['images'];
+    if (!Array.isArray(raw)) { return []; }
+    const source = raw as Record<string, Object>[];
+    const allowed: string[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+    const result: Record<string, string>[] = [];
+    const cap = Math.min(source.length, 4);
+    for (let i = 0; i < cap; i++) {
+      const item = source[i];
+      if (!item || typeof item !== 'object') { continue; }
+      let mime = typeof item['mimeType'] === 'string' ? (item['mimeType'] as string).trim().toLowerCase() : '';
+      let data = typeof item['data'] === 'string' ? (item['data'] as string).trim() : '';
+      if (data.startsWith('data:')) {
+        const comma = data.indexOf(',');
+        if (comma > 5) {
+          const header = data.slice(5, comma);
+          const semi = header.indexOf(';');
+          const inferred = (semi >= 0 ? header.slice(0, semi) : header).trim().toLowerCase();
+          if (mime.length === 0 && inferred.length > 0) { mime = inferred; }
+          data = data.slice(comma + 1).trim();
+        }
+      }
+      if (mime === 'image/jpg') { mime = 'image/jpeg'; }
+      if (!allowed.includes(mime) || data.length === 0 || data.length > 2800000) { continue; }
+      const entry: Record<string, string> = { 'mimeType': mime, 'data': data };
+      result.push(entry);
+    }
+    return result;
+  }
+
   private static openAiMessages(messages: Record<string, Object>[],
     supportsDeveloperRole: boolean = false): Record<string, Object>[] {
     const list: Record<string, Object>[] = [];
@@ -1269,8 +1750,32 @@ export class PluginAiService {
           'tool_call_id': toolCallId,
           'content': content.length > 0 ? content : 'Done'
         });
+      } else if (role === 'user') {
+        const images = PluginAiService.extractImages(message);
+        if (images.length > 0) {
+          const parts: Record<string, Object>[] = [];
+          if (content.length > 0) {
+            const textPart: Record<string, Object> = { 'type': 'text', 'text': content };
+            parts.push(textPart);
+          }
+          for (let j = 0; j < images.length; j++) {
+            const img = images[j];
+            const imageUrlObj: Record<string, Object> = {
+              'url': `data:${img['mimeType']};base64,${img['data']}`
+            };
+            const imgPart: Record<string, Object> = {
+              'type': 'image_url',
+              'image_url': imageUrlObj
+            };
+            parts.push(imgPart);
+          }
+          const entry: Record<string, Object> = { 'role': 'user', 'content': parts };
+          list.push(entry);
+        } else {
+          list.push({ 'role': 'user', 'content': content });
+        }
       } else {
-        list.push({ 'role': role === 'system' ? systemRole : 'user', 'content': content });
+        list.push({ 'role': systemRole, 'content': content });
       }
     }
     return list;
@@ -1325,30 +1830,69 @@ export class PluginAiService {
         if (blocks.length > 0) { list.push({ 'role': 'assistant', 'content': blocks }); }
         continue;
       }
-      const block: Record<string, Object> = role === 'tool'
-        ? {
-            'type': 'tool_result',
-            'tool_use_id': typeof message['toolCallId'] === 'string' ? (message['toolCallId'] as string) : '',
-            'content': content.length > 0 ? content : 'OK',
-            'is_error': message['isError'] === true
-          }
-        : { 'type': 'text', 'text': content };
+      const newBlocks: Record<string, Object>[] = [];
+      if (role === 'tool') {
+        const toolBlock: Record<string, Object> = {
+          'type': 'tool_result',
+          'tool_use_id': typeof message['toolCallId'] === 'string' ? (message['toolCallId'] as string) : '',
+          'content': content.length > 0 ? content : 'OK',
+          'is_error': message['isError'] === true
+        };
+        newBlocks.push(toolBlock);
+      } else {
+        const images = PluginAiService.extractImages(message);
+        for (let j = 0; j < images.length; j++) {
+          const img = images[j];
+          const sourceObj: Record<string, Object> = {
+            'type': 'base64',
+            'media_type': img['mimeType'],
+            'data': img['data']
+          };
+          const imageBlock: Record<string, Object> = {
+            'type': 'image',
+            'source': sourceObj
+          };
+          newBlocks.push(imageBlock);
+        }
+        if (content.length > 0 || newBlocks.length === 0) {
+          const textBlock: Record<string, Object> = { 'type': 'text', 'text': content };
+          newBlocks.push(textBlock);
+        }
+      }
       const previous = list.length > 0 ? list[list.length - 1] : undefined;
       if (previous !== undefined && previous['role'] === 'user' && Array.isArray(previous['content'])) {
         const merged = previous['content'] as Record<string, Object>[];
         if (role === 'tool') {
-          merged.unshift(block);
+          for (let k = newBlocks.length - 1; k >= 0; k--) { merged.unshift(newBlocks[k]); }
         } else {
-          merged.push(block);
+          for (let k = 0; k < newBlocks.length; k++) { merged.push(newBlocks[k]); }
         }
       } else {
-        list.push({ 'role': 'user', 'content': [block] });
+        list.push({ 'role': 'user', 'content': newBlocks });
       }
     }
     return list;
   }
 
-  private static buildBody(profile: PluginAiProfile, params: PluginAiChatParams): string {
+  private static resolveThinkingFormat(profile: PluginAiProfile): string {
+    const configured = profile.compat !== undefined ? profile.compat.thinkingFormat.trim().toLowerCase() : '';
+    if (configured.length > 0 && configured !== 'auto') { return configured; }
+    const url = profile.baseUrl.toLowerCase();
+    const model = profile.model.toLowerCase();
+    if (url.includes('openrouter.ai')) { return 'openrouter'; }
+    if (url.includes('dashscope') || model.includes('qwen')) { return 'qwen'; }
+    if (url.includes('bigmodel.cn') || url.includes('z.ai') || model.startsWith('glm-')) { return 'zai'; }
+    if (url.includes('deepseek.com') || model.includes('deepseek')) { return 'deepseek'; }
+    return 'openai';
+  }
+
+  private static effortBudgetTokens(effort: string): number {
+    if (effort === 'low') { return 2048; }
+    if (effort === 'high') { return 16384; }
+    return 6144;
+  }
+
+  private static buildBody(profile: PluginAiProfile, params: PluginAiChatParams, streaming: boolean = false): string {
     const anthropic = PluginAiService.isAnthropic(profile);
     const systemParts: string[] = [];
     const supportsDev = profile.compat !== undefined && profile.compat.supportsDeveloperRole === true;
@@ -1359,14 +1903,31 @@ export class PluginAiService {
       ? Math.max(512, Math.min(profile.maxTokens, Math.floor(params.maxTokens)))
       : profile.maxTokens;
     const temperature = params.temperature >= 0 ? params.temperature : profile.temperature;
+    const effort = params.reasoningEffort.trim().toLowerCase();
     if (anthropic) {
+      let effectiveMaxTokens = Math.max(1024, Math.min(64000, maxTokens));
       const payload: Record<string, Object> = {
         'model': profile.model,
-        'max_tokens': Math.max(1024, Math.min(64000, maxTokens)),
+        'max_tokens': effectiveMaxTokens,
         'messages': messages
       };
+      let thinkingEnabled = false;
+      if (effort === 'low' || effort === 'medium' || effort === 'high') {
+        const budget = PluginAiService.effortBudgetTokens(effort);
+        if (effectiveMaxTokens <= budget) {
+          effectiveMaxTokens = Math.min(64000, budget + 2048);
+          payload['max_tokens'] = effectiveMaxTokens;
+        }
+        const thinkingObj: Record<string, Object> = { 'type': 'enabled', 'budget_tokens': budget };
+        payload['thinking'] = thinkingObj;
+        thinkingEnabled = true;
+      } else if (effort === 'off') {
+        const thinkingOff: Record<string, Object> = { 'type': 'disabled' };
+        payload['thinking'] = thinkingOff;
+      }
+      if (streaming) { payload['stream'] = true; }
       if (systemParts.length > 0) { payload['system'] = systemParts.join('\n\n'); }
-      if (temperature >= 0) { payload['temperature'] = temperature; }
+      if (!thinkingEnabled && temperature >= 0) { payload['temperature'] = temperature; }
       const tools = PluginAiService.anthropicTools(params.tools);
       if (tools.length > 0) { payload['tools'] = tools; }
       return JSON.stringify(payload);
@@ -1376,10 +1937,32 @@ export class PluginAiService {
     const payload: Record<string, Object> = {
       'model': profile.model,
       'messages': messages,
-      'stream': false,
+      'stream': streaming,
       'temperature': temperature
     };
     payload[maxTokensField] = Math.max(512, Math.min(32768, maxTokens));
+    if (effort === 'off' || effort === 'low' || effort === 'medium' || effort === 'high') {
+      const fmt = PluginAiService.resolveThinkingFormat(profile);
+      if (fmt === 'openrouter') {
+        const reasoningObj: Record<string, Object> = effort === 'off'
+          ? { 'enabled': false }
+          : { 'effort': effort };
+        payload['reasoning'] = reasoningObj;
+      } else if (fmt === 'qwen') {
+        payload['enable_thinking'] = effort !== 'off';
+        if (effort !== 'off') {
+          payload['thinking_budget'] = PluginAiService.effortBudgetTokens(effort);
+        }
+      } else if (fmt === 'deepseek' || fmt === 'zai') {
+        const thinkingObj: Record<string, Object> = { 'type': effort === 'off' ? 'disabled' : 'enabled' };
+        payload['thinking'] = thinkingObj;
+      } else if (fmt === 'chat-template') {
+        const kwargsObj: Record<string, Object> = { 'enable_thinking': effort !== 'off' };
+        payload['chat_template_kwargs'] = kwargsObj;
+      } else if (effort !== 'off') {
+        payload['reasoning_effort'] = effort;
+      }
+    }
     const tools = PluginAiService.openAiTools(params.tools);
     if (tools.length > 0) { payload['tools'] = tools; }
     return JSON.stringify(payload);

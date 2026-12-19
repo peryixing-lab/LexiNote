@@ -6,6 +6,26 @@ import { LexiHotkeySettings } from './LexiHotkeySettings';
  * workspace handler.
  */
 export class LexiShortcutRouter {
+  // A routed editor covers the tab stack but leaves the desktop rail visible.
+  private static readingHandlers: Map<NavPathStack, () => void> = new Map<NavPathStack, () => void>();
+
+  static bindReading(stack: NavPathStack, handler: () => void): void {
+    LexiShortcutRouter.readingHandlers.set(stack, handler);
+  }
+
+  static unbindReading(stack: NavPathStack, handler: () => void): void {
+    if (LexiShortcutRouter.readingHandlers.get(stack) === handler) {
+      LexiShortcutRouter.readingHandlers.delete(stack);
+    }
+  }
+
+  static toggleRoutedReading(stack: NavPathStack): boolean {
+    const handler = LexiShortcutRouter.readingHandlers.get(stack);
+    if (!handler) { return false; }
+    handler();
+    return true;
+  }
+
   private static handler: ((command: string) => void) | null = null;
 
   static register(handler: (command: string) => void): void {

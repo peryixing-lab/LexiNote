@@ -420,12 +420,14 @@ export class PluginManager {
     if (record.state === PluginState.INSTALLED_DISABLED) { return record; }
     if (record.state === PluginState.ACTIVE) {
       await PluginRegistry.setState(pluginId, PluginState.STOPPING);
+      PluginAiService.cancelAllFor(pluginId);
       try {
         await PluginRuntimeController.unload();
       } catch (error) {
         PluginManager.note(pluginId, `onunload 异常：${PluginErrors.messageOf(error)}`);
       }
     }
+    PluginAiService.cancelAllFor(pluginId);
     PluginManager.releasePlugin(pluginId);
     try {
       await PluginRegistry.setState(pluginId, PluginState.INSTALLED_DISABLED);

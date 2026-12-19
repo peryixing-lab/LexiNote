@@ -184,6 +184,7 @@ export type RpcMethod =
   | 'vault.writeText'
   | 'vault.renameText'
   | 'vault.deleteText'
+  | 'vault.semanticSearch'
   | 'metadata.get'
   | 'workspace.activeFile'
   | 'workspace.openFile'
@@ -193,12 +194,16 @@ export type RpcMethod =
   | 'editor.replaceAll'
   | 'commands.register'
   | 'commands.unregister'
+  | 'commands.listHost'
+  | 'commands.executeHost'
   | 'events.on'
   | 'events.off'
   | 'ui.notice'
   | 'ui.confirm'
   | 'ai.status'
   | 'ai.chat'
+  | 'ai.chatStream'
+  | 'ai.cancel'
   | 'ai.configure'
   | 'ai.models'
   | 'ai.balance'
@@ -207,7 +212,50 @@ export type RpcMethod =
   | 'views.open'
   | 'storage.get'
   | 'storage.set'
-  | 'storage.remove';
+  | 'storage.remove'
+  | 'mindmap.list'
+  | 'mindmap.get'
+  | 'mindmap.create'
+  | 'mindmap.update'
+  | 'mindmap.delete'
+  | 'mindmap.open'
+  | 'canvas.list'
+  | 'canvas.get'
+  | 'canvas.create'
+  | 'canvas.update'
+  | 'canvas.delete'
+  | 'canvas.open'
+  | 'settings.get'
+  | 'settings.set';
+
+export type AiReasoningEffort = 'off' | 'low' | 'medium' | 'high';
+
+export interface AiImageAttachment {
+  mimeType: string;
+  data: string;
+  name?: string;
+}
+
+export interface SemanticSearchHit {
+  fileId: string;
+  path: string;
+  title: string;
+  score: number;
+  snippet: string;
+  tags: string[];
+  engine: string;
+}
+
+export interface AiStreamChunk {
+  streamId: string;
+  kind: 'text' | 'reasoning' | 'tool_call' | 'usage' | 'done' | 'error';
+  text?: string;
+  reasoning?: string;
+  toolCall?: { index?: number; id?: string; name?: string; argumentsDelta?: string };
+  usage?: { inputTokens: number; outputTokens: number };
+  finishReason?: string;
+  error?: string;
+}
 
 export const SUPPORTED_CAPABILITIES: readonly Capability[] = [
   'vault.read',
@@ -235,6 +283,7 @@ export const SUPPORTED_RPC_METHODS: readonly RpcMethod[] = [
   'vault.writeText',
   'vault.renameText',
   'vault.deleteText',
+  'vault.semanticSearch',
   'metadata.get',
   'workspace.activeFile',
   'workspace.openFile',
@@ -244,12 +293,16 @@ export const SUPPORTED_RPC_METHODS: readonly RpcMethod[] = [
   'editor.replaceAll',
   'commands.register',
   'commands.unregister',
+  'commands.listHost',
+  'commands.executeHost',
   'events.on',
   'events.off',
   'ui.notice',
   'ui.confirm',
   'ai.status',
   'ai.chat',
+  'ai.chatStream',
+  'ai.cancel',
   'ai.configure',
   'ai.models',
   'ai.balance',
@@ -258,5 +311,19 @@ export const SUPPORTED_RPC_METHODS: readonly RpcMethod[] = [
   'views.open',
   'storage.get',
   'storage.set',
-  'storage.remove'
+  'storage.remove',
+  'mindmap.list',
+  'mindmap.get',
+  'mindmap.create',
+  'mindmap.update',
+  'mindmap.delete',
+  'mindmap.open',
+  'canvas.list',
+  'canvas.get',
+  'canvas.create',
+  'canvas.update',
+  'canvas.delete',
+  'canvas.open',
+  'settings.get',
+  'settings.set'
 ] as const;

@@ -65,6 +65,17 @@ export class LexiEcosystemLink {
       req.action = 'quick';
       return req;
     }
+    if (routeKey === 'insert' || routeKey === 'note/insert') {
+      const noteId = (query.get('noteId') || query.get('id') || '').slice(0, 128);
+      if (noteId && !/^[A-Za-z0-9_-]{1,128}$/.test(noteId)) {
+        return undefined;
+      }
+      const req = new LexiDeepLinkRequest();
+      req.action = 'insert';
+      req.noteId = noteId;
+      req.title = (query.get('title') || '').slice(0, 160);
+      return req;
+    }
     if (routeKey === 'open' || routeKey === 'note/open' || routeKey === 'note') {
       const noteId = (query.get('noteId') || query.get('id') || '').slice(0, 128);
       const title = (query.get('title') || '').slice(0, 160);
@@ -108,7 +119,7 @@ export class LexiEcosystemLink {
         return false;
       }
     }
-    if (/^lumikit:\/\/(?:inventory\?itemId=[A-Za-z0-9_-]{1,128}|tool\?id=[a-z0-9-]{1,64})$/i.test(target)) {
+    if (/^lumikit:\/\/(?:inventory\?itemId=[A-Za-z0-9_-]{1,128}|tool\?id=[a-z0-9-]{1,64})(?:&[A-Za-z0-9_=%.,~-]{1,512})*$/i.test(target)) {
       return true;
     }
     return false;
@@ -147,5 +158,19 @@ export class LexiEcosystemLink {
       return '';
     }
     return `lumikit://tool?id=${clean}`;
+  }
+
+  static lumiKitToolLaunchUri(toolId: string, callbackNoteId: string = '', callbackNoteTitle: string = ''): string {
+    const base = LexiEcosystemLink.lumiKitToolUri(toolId);
+    if (!base) {
+      return '';
+    }
+    const cleanNoteId = (callbackNoteId || '').trim();
+    if (!cleanNoteId || !/^[A-Za-z0-9_-]{1,128}$/.test(cleanNoteId)) {
+      return `${base}&source=lexinote`;
+    }
+    const cleanTitle = (callbackNoteTitle || '').replace(/[\r\n\u0000-\u001f]+/g, ' ').trim().slice(0, 80);
+    const titlePart = cleanTitle ? `&noteTitle=${encodeURIComponent(cleanTitle)}` : '';
+    return `${base}&source=lexinote&callbackApp=lexinote&callbackAction=insert&noteId=${encodeURIComponent(cleanNoteId)}${titlePart}`;
   }
 }

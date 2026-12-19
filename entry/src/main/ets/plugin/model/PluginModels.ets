@@ -301,7 +301,7 @@ export class PluginCoreEvent {
 
 /** Limits enforced by the host for every plugin. */
 export class PluginLimits {
-  static readonly MAX_RPC_BYTES: number = 512 * 1024;
+  static readonly MAX_RPC_BYTES: number = 6 * 1024 * 1024;
   static readonly MAX_RESULT_BYTES: number = 2 * 1024 * 1024;
   static readonly MAX_RPC_IN_FLIGHT: number = 16;
   static readonly RPC_TIMEOUT_MS: number = 15000;

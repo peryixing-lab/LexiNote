@@ -20,8 +20,13 @@ const status = (pluginId) => ai.statusFor(pluginId).then(JSON.parse);
 const chat = (pluginId, params) => ai.chatFor(pluginId, JSON.stringify(params));
 const prefs = () => box.state.prefs;
 const secretKeyV2 = (pluginId, profileId) => `pluginAiSecret.v2.${pluginId}:${profileId}`;
+const assetAlias = (pluginId, profileId) => `lexinote.plugin.secret:${secretKeyV2(pluginId, profileId)}`;
 const bindingKey = (pluginId) => `pluginAiBinding.v2.${pluginId}`;
 const secretPrefs = () => box.state.secretPrefs;
+const assetValue = (pluginId, profileId) => {
+  const bytes = box.state.assetStore.get(assetAlias(pluginId, profileId));
+  return bytes ? Buffer.from(bytes).toString('utf8') : undefined;
+};
 
 (async () => {
   ai.resetForTests();
@@ -50,7 +55,8 @@ const secretPrefs = () => box.state.secretPrefs;
   ok(!String(prefs().get(bindingKey('plugin.a'))).includes(longKey), 'binding record never contains the raw key');
   ok(String(prefs().get(bindingKey('plugin.a'))).includes('DEEPSEEK_API_KEY'), 'binding holds symbolic credentialRef');
   ok(!prefs().has(secretKeyV2('plugin.a', 'a1')), 'general prefs never hold secret slot');
-  eq(secretPrefs().get(secretKeyV2('plugin.a', 'a1')), longKey, 'isolated host secret store holds key');
+  ok(!secretPrefs().has(secretKeyV2('plugin.a', 'a1')), 'plaintext preferences stay empty when Asset Store is available');
+  eq(assetValue('plugin.a', 'a1'), longKey, 'hardware Asset Store holds key');
   ok(!JSON.stringify(await status('plugin.a')).includes(longKey), 'status never contains the raw key');
 
   // 2. Bindings are per plugin: B cannot read or spend A's key.
@@ -93,7 +99,7 @@ const secretPrefs = () => box.state.secretPrefs;
     action: 'save', profileId: 'env_prof', baseUrl: 'https://api.deepseek.com',
     model: 'deepseek-chat', clearApiKey: true
   });
-  ok(!secretPrefs().has(secretKeyV2('plugin.a', 'env_prof')), 'clearApiKey deletes stored secret');
+  ok(!secretPrefs().has(secretKeyV2('plugin.a', 'env_prof')) && !assetValue('plugin.a', 'env_prof'), 'clearApiKey deletes stored secret');
   eq(cleared.credentialSource, 'env', 'clearing store falls back to env when env var set');
   await configure('plugin.a', { action: 'remove', profileId: 'env_prof' });
   ai.setEnvForTests('ENV_ONLY_KEY', '');
@@ -147,7 +153,7 @@ const secretPrefs = () => box.state.secretPrefs;
   const selected = await configure('plugin.a', { action: 'select', profileId: 'a1' });
   eq(selected.profileId, 'a1', 'select returns the active profile');
   await configure('plugin.a', { action: 'remove', profileId: 'anthropic' });
-  ok(!secretPrefs().has(secretKeyV2('plugin.a', 'anthropic')) && !prefs().has(secretKeyV2('plugin.a', 'anthropic')), 'removed secret cleared');
+  ok(!secretPrefs().has(secretKeyV2('plugin.a', 'anthropic')) && !assetValue('plugin.a', 'anthropic') && !prefs().has(secretKeyV2('plugin.a', 'anthropic')), 'removed secret cleared');
   ok(!String(prefs().get(bindingKey('plugin.a'))).includes('sk-anthropic'), 'removed key absent from binding');
 
   // 9. dsh apiKeyFailure validation: illegal chars, wrapped quotes, and ENV_VAR=value rejected without echoing secret.
@@ -182,7 +188,16 @@ const secretPrefs = () => box.state.secretPrefs;
   eq(migrated.profileId, 'legacy', 'legacy profile id');
   ok(!prefs().get('pluginAiConfig.v1'), 'legacy record cleared');
   ok(!String(prefs().get(bindingKey('lexinote.harness'))).includes('sk-legacy'), 'legacy key not in binding');
-  eq(secretPrefs().get(secretKeyV2('lexinote.harness', 'legacy')), 'sk-legacy', 'legacy key stored in isolated host slot');
+  ok(!secretPrefs().has(secretKeyV2('lexinote.harness', 'legacy')), 'legacy plaintext preference removed after migration');
+  eq(assetValue('lexinote.harness', 'legacy'), 'sk-legacy', 'legacy key migrated into hardware Asset Store');
+
+  // 10b. Legacy plaintext slot in lexinote_plugin_secrets migrates into Asset Store on first read and is purged.
+  box.state.assetStore.delete(assetAlias('plugin.a', 'a1'));
+  secretPrefs().set(secretKeyV2('plugin.a', 'a1'), 'sk-pref-plaintext-999');
+  const afterMigrate = await status('plugin.a');
+  eq(afterMigrate.configured, true, 'existing profile resolves from legacy secretPrefs');
+  eq(assetValue('plugin.a', 'a1'), 'sk-pref-plaintext-999', 'plaintext secretPrefs migrated into Asset Store');
+  ok(!secretPrefs().has(secretKeyV2('plugin.a', 'a1')), 'plaintext secretPrefs deleted after migration');
 
   // 11. The legacy provider blob never reaches the page's boot mirror.
   const mirror = JSON.stringify({
@@ -205,7 +220,7 @@ const secretPrefs = () => box.state.secretPrefs;
   // 13. Clearing a plugin removes every profile and secret it owns.
   await ai.clear('plugin.a');
   eq(prefs().get(bindingKey('plugin.a')), '', 'binding cleared');
-  ok(!secretPrefs().has(secretKeyV2('plugin.a', 'a1')) && !prefs().has(secretKeyV2('plugin.a', 'a1')), 'secret cleared');
+  ok(!secretPrefs().has(secretKeyV2('plugin.a', 'a1')) && !assetValue('plugin.a', 'a1') && !prefs().has(secretKeyV2('plugin.a', 'a1')), 'secret cleared');
   eq((await status('plugin.a')).configured, false, 'plugin unbound after clear');
 
   console.log(`plugin-ai-credentials-regression: ${checks} checks passed`);

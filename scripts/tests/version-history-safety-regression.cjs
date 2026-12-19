@@ -428,6 +428,38 @@ const tests = [
     assert.ok(chosenTheirs.content.includes('窗口 A 的修改'));
     const histAfterTheirs = await S.getNoteHistory('shared-note');
     assert.ok(histAfterTheirs.some((r) => r.snapshot.content.includes('另一窗口的竞争草稿') && r.reason === 'conflict-backup'));
+  }],
+
+  ['7. history bindSheet hosts provide a native title bar and hide duplicate panel headings', () => {
+    const etsRoot = path.resolve(__dirname, '../../entry/src/main/ets');
+    const panelSrc = fs.readFileSync(path.join(etsRoot, 'components/LexiHistoryPanel.ets'), 'utf8');
+    assert.match(panelSrc, /@Prop\s+showTitle:\s*boolean\s*=\s*true;/);
+    assert.match(panelSrc, /if\s*\(this\.showTitle\)\s*\{\s*Text\(this\.conflictMode\s*\?\s*'版本冲突对比与合并'\s*:\s*'版本历史与差异对比'\)/);
+
+    const hosts = [
+      ['components/LexiWorkspaceEditor.ets', '.bindSheet($$this.showHistorySheet, this.historySheetContent, {'],
+      ['pages/NoteEditorPage.ets', '.bindSheet($$this.showHistorySheet, this.historySheetContent, {'],
+      ['components/LexiContextActionHost.ets', '.bindSheet($$this.showPanel, this.panel, {'],
+      ['components/LexiKnowledgePanel.ets', '.bindSheet($$this.panelOpen, this.panelContent, {']
+    ];
+    for (const [rel, sheetStart] of hosts) {
+      const src = fs.readFileSync(path.join(etsRoot, rel), 'utf8');
+      const panelCallAt = src.indexOf('LexiHistoryPanel({');
+      assert.ok(panelCallAt >= 0, `${rel} must render LexiHistoryPanel`);
+      const panelCallEnd = src.indexOf('})', panelCallAt);
+      assert.ok(panelCallEnd > panelCallAt, `${rel} LexiHistoryPanel call must terminate`);
+      const panelCall = src.slice(panelCallAt, panelCallEnd);
+      assert.match(panelCall, /showTitle:\s*false\b/, `${rel} must pass showTitle: false to LexiHistoryPanel`);
+
+      const sheetAt = src.indexOf(sheetStart);
+      assert.ok(sheetAt >= 0, `${rel} must declare expected history bindSheet`);
+      const sheetEnd = src.indexOf('})', sheetAt);
+      assert.ok(sheetEnd > sheetAt, `${rel} history bindSheet options must terminate`);
+      const sheetOptions = src.slice(sheetAt, sheetEnd);
+      if (/showClose:\s*true\b/.test(sheetOptions)) {
+        assert.match(sheetOptions, /\btitle:\s*\{/, `${rel} must provide title in bindSheet options when showClose is true`);
+      }
+    }
   }]
 ];
 

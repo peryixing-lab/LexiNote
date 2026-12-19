@@ -416,7 +416,7 @@ export struct CanvasPage {
             .id('canvas-board')
             .accessibilityText(`白板画布，${this.board.cards.length} 张卡片。拖动卡片调整位置，拖动空白平移。`)
             .width('100%')
-            .height(350)
+            .height(this.viewportWidth >= 840 ? 540 : 380)
             .backgroundColor(this.palette.canvas_surface)
             .borderRadius(24)
             .onReady(() => {

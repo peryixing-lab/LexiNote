@@ -5,7 +5,7 @@ import { util } from '@kit.ArkTS';
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { LexiFrontmatter } from './LexiFrontmatter';
 import { NoteItem, NoteProperty, VaultItem } from './LexiModels';
-import { LexiShareContent, LexiShareDraft, LexiShareRecord } from './LexiShareContent';
+import { LexiInsertPayload, LexiShareAssetRef, LexiShareContent, LexiShareDraft, LexiShareRecord } from './LexiShareContent';
 import { LexiStorageService } from './LexiStorageService';
 
 class LexiShareUDMFValue {
@@ -27,6 +27,10 @@ export class LexiShareCapture {
   private static sessions: Map<string, UIExtensionContentSession> = new Map<string, UIExtensionContentSession>();
   private static sessionStorage: Map<UIExtensionContentSession, LocalStorage> = new Map<UIExtensionContentSession, LocalStorage>();
   private static saveQueue: Promise<void> = Promise.resolve();
+  static readonly SYNC_START: string = '<!-- lumikit://sync/start -->';
+  static readonly SYNC_END: string = '<!-- lumikit://sync/end -->';
+  private static readonly LEGACY_SYNC_START: string = '<!-- lumikit:sync:start -->';
+  private static readonly LEGACY_SYNC_END: string = '<!-- lumikit:sync:end -->';
 
   static fileNameFromUri(uri: string): string {
     if (!uri) { return ''; }
@@ -119,6 +123,87 @@ export class LexiShareCapture {
     }
   }
 
+  static parseIncomingAssets(want: Want): LexiShareAssetRef[] {
+    const out: LexiShareAssetRef[] = [];
+    const seen = new Set<string>();
+    const rawMeta = typeof want.parameters?.lexinoteAssetMeta === 'string'
+      ? (want.parameters.lexinoteAssetMeta as string).trim()
+      : '';
+    if (rawMeta) {
+      try {
+        const parsed = JSON.parse(rawMeta) as LexiShareAssetRef[];
+        if (Array.isArray(parsed)) {
+          for (let i = 0; i < parsed.length && out.length < 8; i++) {
+            const item = parsed[i];
+            if (!item || typeof item.uri !== 'string' || typeof item.placeholder !== 'string') { continue; }
+            const uri = item.uri.trim();
+            const placeholder = item.placeholder.trim();
+            if (!placeholder || !/^(?:file|content):\/\//i.test(uri) || seen.has(placeholder)) { continue; }
+            const ref = new LexiShareAssetRef();
+            ref.placeholder = placeholder;
+            ref.uri = uri;
+            ref.fileName = typeof item.fileName === 'string' ? item.fileName.trim() : '';
+            ref.mime = typeof item.mime === 'string' ? item.mime.trim() : '';
+            seen.add(placeholder);
+            out.push(ref);
+          }
+        }
+      } catch {}
+    }
+    return out;
+  }
+
+  static insertPayloadFromWant(want: Want): LexiInsertPayload | undefined {
+    const uri = typeof want.uri === 'string' ? want.uri.trim() : '';
+    const isInsertUri = /^lexinote:\/\/insert(?:\?|$)/i.test(uri);
+    const paramAction = typeof want.parameters?.lexinoteInsertAction === 'string'
+      ? (want.parameters.lexinoteInsertAction as string).trim().toLowerCase()
+      : '';
+    if (!isInsertUri && paramAction !== 'insert') {
+      return undefined;
+    }
+    const paramMarkdown = typeof want.parameters?.lexinoteInsertMarkdown === 'string'
+      ? (want.parameters.lexinoteInsertMarkdown as string)
+      : '';
+    const paramNoteId = typeof want.parameters?.lexinoteInsertNoteId === 'string'
+      ? (want.parameters.lexinoteInsertNoteId as string).trim()
+      : '';
+    const paramNoteTitle = typeof want.parameters?.lexinoteInsertNoteTitle === 'string'
+      ? (want.parameters.lexinoteInsertNoteTitle as string).trim()
+      : '';
+    const paramSource = typeof want.parameters?.lexinoteSourceApp === 'string'
+      ? (want.parameters.lexinoteSourceApp as string).trim()
+      : '';
+    let uriNoteId = '';
+    let uriMarkdown = '';
+    if (isInsertUri) {
+      const qIdx = uri.indexOf('?');
+      if (qIdx >= 0) {
+        const pairs = uri.slice(qIdx + 1).split('&');
+        for (const pair of pairs) {
+          const eq = pair.indexOf('=');
+          if (eq < 0) { continue; }
+          const k = LexiShareCapture.decodeQueryParam(pair.slice(0, eq)).trim();
+          const v = LexiShareCapture.decodeQueryParam(pair.slice(eq + 1));
+          if (k === 'noteId' && !uriNoteId) { uriNoteId = v.trim(); }
+          else if (k === 'content' && !uriMarkdown) { uriMarkdown = v; }
+        }
+      }
+    }
+    const markdown = (paramMarkdown || uriMarkdown).replace(/\r\n?/g, '\n').trim();
+    if (!markdown) {
+      return undefined;
+    }
+    const payload = new LexiInsertPayload();
+    payload.eventId = util.generateRandomUUID(true);
+    payload.sourceApp = paramSource || 'LumiKit';
+    payload.noteId = (paramNoteId || uriNoteId).slice(0, 128);
+    payload.noteTitle = paramNoteTitle.slice(0, 160);
+    payload.markdown = markdown;
+    payload.assets = LexiShareCapture.parseIncomingAssets(want);
+    return payload;
+  }
+
   static draftFromDirectWant(want: Want, sessionId: string): LexiShareDraft | undefined {
     const paramContent = typeof want.parameters?.lexinoteMarkdownContent === 'string'
       ? (want.parameters.lexinoteMarkdownContent as string)
@@ -152,7 +237,9 @@ export class LexiShareCapture {
     record.title = (paramTitle || uriTitle || '词萤学习笔记').trim();
     record.content = finalContent;
     record.isMarkdownFile = true;
-    return LexiShareContent.fromRecords([record], sessionId, Date.now());
+    const draft = LexiShareContent.fromRecords([record], sessionId, Date.now());
+    draft.assets = LexiShareCapture.parseIncomingAssets(want);
+    return draft;
   }
 
   static draftFromWantUri(want: Want, sessionId: string): LexiShareDraft | undefined {
@@ -169,6 +256,13 @@ export class LexiShareCapture {
 
   static receiveWantMarkdown(want: Want): boolean {
     const sessionId = util.generateRandomUUID(true);
+    try {
+      const insertPayload = LexiShareCapture.insertPayloadFromWant(want);
+      if (insertPayload) {
+        AppStorage.setOrCreate<string>('lexiEcosystemInsertIncoming', JSON.stringify(insertPayload));
+        return true;
+      }
+    } catch {}
     try {
       const directMarkdownDraft = LexiShareCapture.draftFromDirectWant(want, sessionId);
       if (directMarkdownDraft) {
@@ -392,6 +486,169 @@ export class LexiShareCapture {
     return [resolvedTitle || '联动导入笔记', lines.join('\n').trim()];
   }
 
+  private static findSyncRange(body: string): number[] {
+    const pairs: string[][] = [
+      [LexiShareCapture.SYNC_START, LexiShareCapture.SYNC_END],
+      [LexiShareCapture.LEGACY_SYNC_START, LexiShareCapture.LEGACY_SYNC_END]
+    ];
+    for (let i = 0; i < pairs.length; i++) {
+      const startMarker = pairs[i][0];
+      const endMarker = pairs[i][1];
+      const startIdx = body.indexOf(startMarker);
+      if (startIdx < 0) { continue; }
+      const endIdx = body.indexOf(endMarker, startIdx + startMarker.length);
+      if (endIdx < 0) { continue; }
+      return [startIdx, endIdx + endMarker.length, startIdx + startMarker.length, endIdx];
+    }
+    return [];
+  }
+
+  static extractSyncKey(properties: NoteProperty[]): string {
+    if (!properties || properties.length === 0) { return ''; }
+    const direct = properties.find((p: NoteProperty): boolean => p.key === 'source_key' && !!p.propValue.trim());
+    if (direct) { return direct.propValue.trim().toLowerCase(); }
+    const sourceApp = (properties.find((p: NoteProperty): boolean => p.key === 'source_app')?.propValue || '').trim().toLowerCase();
+    if (sourceApp === 'lumikit') {
+      const itemId = (properties.find((p: NoteProperty): boolean => p.key === 'item_id')?.propValue || '').trim();
+      if (itemId) { return `lumikit:item:${itemId}`.toLowerCase(); }
+      const responseId = (properties.find((p: NoteProperty): boolean => p.key === 'response_id')?.propValue || '').trim();
+      if (responseId) { return `lumikit:form-response:${responseId}`.toLowerCase(); }
+      const formId = (properties.find((p: NoteProperty): boolean => p.key === 'form_id')?.propValue || '').trim();
+      if (formId) { return `lumikit:form:${formId}`.toLowerCase(); }
+    }
+    return '';
+  }
+
+  static mergeSyncedBody(existingBody: string, incomingBody: string): string {
+    const existing = (existingBody || '').replace(/\r\n?/g, '\n').trim();
+    const incoming = (incomingBody || '').replace(/\r\n?/g, '\n').trim();
+    const incomingRange = LexiShareCapture.findSyncRange(incoming);
+    if (incomingRange.length === 0) {
+      return incoming;
+    }
+    const newZone = incoming.slice(incomingRange[0], incomingRange[1]);
+    const existingRange = LexiShareCapture.findSyncRange(existing);
+    if (existingRange.length > 0) {
+      const prefix = existing.slice(0, existingRange[0]);
+      const suffix = existing.slice(existingRange[1]);
+      return `${prefix}${newZone}${suffix}`.trim();
+    }
+    if (!existing) {
+      return incoming;
+    }
+    const incomingCore = incoming.slice(incomingRange[2], incomingRange[3]).trim();
+    if (existing === incomingCore) {
+      return incoming;
+    }
+    return `${newZone}\n\n## 原有笔记内容（同步前保留）\n\n${existing}`.trim();
+  }
+
+  static mergeTags(existingTags: string[], incomingTags: string[]): string[] {
+    const merged: string[] = [];
+    for (let i = 0; i < incomingTags.length; i++) {
+      const tag = incomingTags[i].trim();
+      if (tag && !merged.includes(tag)) { merged.push(tag); }
+    }
+    for (let i = 0; i < existingTags.length; i++) {
+      const tag = existingTags[i].trim();
+      if (tag && !merged.includes(tag)) { merged.push(tag); }
+    }
+    return merged;
+  }
+
+  static mergeProperties(existingProps: NoteProperty[], incomingProps: NoteProperty[]): NoteProperty[] {
+    const merged: NoteProperty[] = incomingProps.map((p: NoteProperty): NoteProperty => new NoteProperty(p.key, p.propValue));
+    const incomingKeys = new Set<string>(incomingProps.map((p: NoteProperty): string => p.key));
+    for (let i = 0; i < existingProps.length; i++) {
+      const existing = existingProps[i];
+      if (existing.key && !incomingKeys.has(existing.key)) {
+        merged.push(new NoteProperty(existing.key, existing.propValue));
+      }
+    }
+    return merged;
+  }
+
+  static async materializeAssets(
+    context: common.Context,
+    vaultId: string,
+    projectId: string,
+    notePath: string,
+    markdown: string,
+    assets: LexiShareAssetRef[] | undefined
+  ): Promise<string> {
+    if (!markdown || !assets || assets.length === 0) {
+      return markdown;
+    }
+    let resolved = markdown;
+    for (let i = 0; i < assets.length; i++) {
+      const asset = assets[i];
+      if (!asset || !asset.placeholder || !resolved.includes(asset.placeholder)) {
+        continue;
+      }
+      let relPath = '';
+      if (typeof LexiStorageService.importAttachmentUriForVault === 'function') {
+        try {
+          relPath = await LexiStorageService.importAttachmentUriForVault(
+            context,
+            vaultId,
+            projectId,
+            notePath,
+            asset.uri,
+            asset.fileName
+          );
+        } catch {}
+      }
+      if (relPath) {
+        resolved = resolved.split(asset.placeholder).join(relPath);
+      } else {
+        const escaped = asset.placeholder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const label = asset.fileName || '附件';
+        resolved = resolved.replace(new RegExp(`!?\\[[^\\]]*\\]\\(${escaped}\\)`, 'g'), `> 📎 附件：\`${label}\`（未随附原文件）`);
+      }
+    }
+    return resolved;
+  }
+
+  static async applyInsertToStoredNote(context: common.Context, payload: LexiInsertPayload): Promise<NoteItem | undefined> {
+    await LexiStorageService.init(context);
+    let target = payload.noteId ? await LexiStorageService.getNoteById(payload.noteId) : undefined;
+    if (target && (target.trashedAt > 0 || target.sourceMissing)) {
+      target = undefined;
+    }
+    if (!target) {
+      const activeVaultId = await LexiStorageService.getActiveVaultId();
+      const notes = (await LexiStorageService.getNotes(activeVaultId)).filter(
+        (n: NoteItem): boolean => n.trashedAt === 0 && !n.sourceMissing
+      );
+      if (payload.noteTitle) {
+        target = notes.find((n: NoteItem): boolean => n.title.trim().toLowerCase() === payload.noteTitle.trim().toLowerCase());
+      }
+      if (!target && notes.length > 0) {
+        target = notes[0];
+      }
+    }
+    if (!target) {
+      return undefined;
+    }
+    const resolvedSnippet = await LexiShareCapture.materializeAssets(
+      context,
+      target.vaultId,
+      target.projectId || '',
+      target.path || '',
+      payload.markdown,
+      payload.assets
+    );
+    const parsed = LexiFrontmatter.parse(target.content || '');
+    const existingBody = parsed.body.replace(/\r\n?/g, '\n').trimEnd();
+    const combinedBody = existingBody ? `${existingBody}\n\n${resolvedSnippet.trim()}\n` : `${resolvedSnippet.trim()}\n`;
+    const draft = JSON.parse(JSON.stringify(target)) as NoteItem;
+    draft.content = parsed.hasFrontmatter
+      ? `---\n${parsed.rawHeader}\n---\n${combinedBody}`
+      : combinedBody;
+    draft.content = LexiFrontmatter.serialize(draft);
+    return LexiStorageService.saveNote(context, draft);
+  }
+
   static async saveToEcosystemWorkspace(
     context: common.Context,
     draft: LexiShareDraft,
@@ -437,36 +694,69 @@ export class LexiShareCapture {
         : (draft.title || '').replace(/\.(md|markdown)$/i, '').trim();
     const cleanedPair = LexiShareCapture.stripDuplicateLeadingH1(parsed.body, initialTitle);
     const noteTitle = cleanedPair[0].slice(0, 160);
-    const cleanBody = cleanedPair[1];
+    let cleanBody = cleanedPair[1];
     const targetNotebook = parsed.notebook.trim()
       ? parsed.notebook.trim().slice(0, 80)
       : notebookProp
         ? notebookProp.propValue.trim().slice(0, 80)
         : defaultNotebook;
 
+    const incomingSyncKey = LexiShareCapture.extractSyncKey(parsed.properties);
     const existingNotes = (await LexiStorageService.getNotes(targetVault.id)).filter(
       (n: NoteItem): boolean => n.trashedAt === 0 && !n.sourceMissing
     );
-    const existing = existingNotes.find(
-      (n: NoteItem): boolean =>
-        n.title.trim().toLowerCase() === noteTitle.toLowerCase() &&
-        n.notebook.trim() === targetNotebook
+    let existing: NoteItem | undefined = undefined;
+    if (incomingSyncKey) {
+      existing = existingNotes.find((n: NoteItem): boolean => {
+        const noteKey = LexiShareCapture.extractSyncKey(n.properties || []);
+        if (noteKey === incomingSyncKey) { return true; }
+        const parsedExisting = LexiFrontmatter.parse(n.content || '');
+        return LexiShareCapture.extractSyncKey(parsedExisting.properties) === incomingSyncKey;
+      });
+    }
+    if (!existing) {
+      existing = existingNotes.find(
+        (n: NoteItem): boolean =>
+          n.title.trim().toLowerCase() === noteTitle.toLowerCase() &&
+          n.notebook.trim() === targetNotebook
+      );
+    }
+
+    const note = existing ? JSON.parse(JSON.stringify(existing)) as NoteItem : new NoteItem();
+    cleanBody = await LexiShareCapture.materializeAssets(
+      context,
+      targetVault.id,
+      '',
+      note.path || '',
+      cleanBody,
+      draft.assets
     );
-    const note = existing ? existing : new NoteItem();
+
+    const existingParsed = existing ? LexiFrontmatter.parse(existing.content || '') : undefined;
+    const finalBody = existingParsed
+      ? LexiShareCapture.mergeSyncedBody(existingParsed.body, cleanBody)
+      : cleanBody;
+
     note.vaultId = targetVault.id;
     note.projectId = '';
     note.title = noteTitle;
     note.notebook = targetNotebook;
     note.noteType = 'markdown';
     note.editorLevel = 'pro';
-    note.tags = parsed.tags.slice();
-    const props = parsed.properties.filter((p: NoteProperty): boolean => p.key !== 'title' && p.key !== 'notebook');
+    note.tags = existing
+      ? LexiShareCapture.mergeTags(existing.tags || [], parsed.tags)
+      : parsed.tags.slice();
+    const incomingProps = parsed.properties.filter((p: NoteProperty): boolean => p.key !== 'title' && p.key !== 'notebook');
+    const mergedProps = existing
+      ? LexiShareCapture.mergeProperties(existing.properties || [], incomingProps)
+      : incomingProps;
+    const props = mergedProps.filter((p: NoteProperty): boolean => p.key !== 'title' && p.key !== 'notebook');
     props.unshift(new NoteProperty('notebook', targetNotebook));
     props.unshift(new NoteProperty('title', noteTitle));
     note.properties = props;
     note.content = parsed.hasFrontmatter
-      ? `---\n${parsed.rawHeader}\n---\n${cleanBody}\n`
-      : `${cleanBody}\n`;
+      ? `---\n${parsed.rawHeader}\n---\n${finalBody}\n`
+      : `${finalBody}\n`;
     note.content = LexiFrontmatter.serialize(note);
     return LexiStorageService.saveNote(context, note);
   }

@@ -2,6 +2,7 @@ import { LexiTheme, LexiThemePalette } from '../core/LexiTheme';
 import { LexiTokens } from '../core/LexiTokens';
 import { LexiMotion } from '../core/LexiMotion';
 import { LexiEditingActions } from '../core/LexiEditingActions';
+import { LexiShortcutRouter } from '../core/LexiShortcutRouter';
 import { LexiHotkeySettings } from '../core/LexiHotkeySettings';
 import { LexiAppearanceSettings } from '../core/LexiAppearanceSettings';
 import { common } from '@kit.AbilityKit';
@@ -32,12 +33,17 @@ import {
 import { LexiRelations } from '../core/LexiRelations';
 import { MarkdownEngine } from '../core/MarkdownEngine';
 import { LexiFrontmatter } from '../core/LexiFrontmatter';
+import { LexiEcosystemLink } from '../core/LexiEcosystemLink';
+import { LexiExportService } from '../core/LexiExportService';
+import { LexiInsertPayload } from '../core/LexiShareContent';
 import { LexiShareCapture } from '../core/LexiShareCapture';
 import { LexiSharableNoteSnapshot, LexiShareService } from '../core/LexiShareService';
 import { LexiStorageService } from '../core/LexiStorageService';
 import { LexiTemplateItem, LexiTemplateLibrary } from '../core/LexiTemplateLibrary';
 import { LexiCaptureAssistantPanel } from '../components/LexiCaptureAssistantPanel';
 import { LexiHistoryPanel } from '../components/LexiHistoryPanel';
+import { LexiReadAloudBar } from '../components/LexiReadAloudBar';
+import { LexiNoteSpeech, LexiReadAloudSnapshot } from '../core/LexiNoteSpeech';
 import { LexiDraftWalEntry } from '../core/LexiNoteHistory';
 import { LexiContinuationData, LexiContinuationDraft } from '../core/LexiContinuationData';
 import { LexiContinuationSession } from '../core/LexiContinuationSession';
@@ -79,6 +85,7 @@ export struct NoteEditorPage {
   @StorageProp('lexiAnchorRequest') @Watch('anchorRequested') anchorRequest: number = 0;
   @StorageProp('lexiWorkspaceRevision') @Watch('workspaceRefreshed') private workspaceRevision: number = 0;
   @StorageProp('lexiAbilityForeground') private abilityForeground: boolean = true;
+  @StorageProp('lexiEcosystemInsertIncoming') @Watch('handleEcosystemInsert') private ecosystemInsertIncoming: string = '';
   @State private completionItems: LexiCompletionCandidate[] = [];
   @State private completionIndex: number = 0;
   private completionContext: LexiCompletionContext = new LexiCompletionContext();
@@ -149,6 +156,11 @@ export struct NoteEditorPage {
   private pendingToolSnippet: string = '';
   private pendingToolFormat: string = '';
   @State private showAssistantPanel: boolean = false;
+  @State private readAloudState: string = 'idle';
+  @State private readAloudMessage: string = '';
+  @State private readAloudProgress: number = 0;
+  @State private readAloudTotal: number = 0;
+  private readAloud: LexiNoteSpeech = new LexiNoteSpeech();
   private pendingAssistantOpen: boolean = false;
   private pendingAssistantSnippet: string = '';
   private assistantSelectionStart: number = 0;
@@ -161,6 +173,13 @@ export struct NoteEditorPage {
   @State private pageLoaded: boolean = false;
   private pendingRouteRestore: boolean = false;
   private focusRevision: number = 0;
+  private toggleReadingView: () => void = (): void => {
+    if (!this.pageLoaded || this.conflictResolving) { this.toast('请等待笔记加载或冲突处理完成'); return; }
+    this.liveController.finishEditing();
+    this.selectViewMode(this.viewMode === 'preview' ? (this.editorDefaultMode === 'source' ? 'edit' : 'live') : 'preview');
+    this.toast(this.viewMode === 'preview' ? '阅读视图' : '编辑视图');
+  };
+
   private pathStack: NavPathStack = new NavPathStack();
 
   aboutToAppear(): void {
@@ -226,6 +245,9 @@ export struct NoteEditorPage {
   }
 
   private syncPluginIdentity(): void {
+    if (!this.templateMode && !this.externalFileMode && this.note.id.length > 0) {
+      AppStorage.setOrCreate('lexiActiveEditorNoteId', this.note.id);
+    }
     const handle = LexiEditorBridge.byId(this.pluginHandleId);
     if (!handle) { return; }
     handle.noteId = this.note.id;
@@ -233,7 +255,13 @@ export struct NoteEditorPage {
   }
 
   aboutToDisappear(): void {
+    LexiShortcutRouter.unbindReading(this.pathStack, this.toggleReadingView);
     this.pageAttached = false; this.pageVisible = false; this.focusRevision++; this.externalReadRevision++;
+    if (this.note.id && AppStorage.get<string>('lexiActiveEditorNoteId') === this.note.id) {
+      AppStorage.setOrCreate('lexiActiveEditorNoteId', '');
+    }
+    if (this.readAloud) { this.readAloud.dispose(); }
+    this.readAloudState = 'idle';
     LexiStorageService.unregisterDraftFlusher(this.continuationOwner);
     if (this.pluginHandleId.length > 0) { LexiEditorBridge.unregister(this.pluginHandleId); this.pluginHandleId = ''; }
     LexiShareService.deactivateKnockSource(this.continuationOwner);
@@ -438,7 +466,7 @@ export struct NoteEditorPage {
       return true;
     }
     if (command === 'save') { (this.externalFileMode ? this.saveExternalFileOnly(false) : this.persistNow()).catch((error: Error): void => { this.toast(error.message); }); return true; }
-    if (command === 'reading') { this.selectViewMode(this.viewMode === 'preview' ? 'live' : 'preview'); return true; }
+    if (command === 'reading') { this.toggleReadingView(); return true; }
     if (command === 'source-toggle') { this.selectViewMode(this.viewMode === 'edit' ? 'live' : 'edit'); return true; }
     if (command === 'outline') { this.openOutlineSheet(); return true; }
     if (command === 'properties') { this.showPropertiesPanel = true; return true; }
@@ -886,11 +914,15 @@ export struct NoteEditorPage {
   }
 
   private acceptCompletion(candidate: LexiCompletionCandidate): void {
+    const ecoTool = LexiCompletion.ecosystemToolForCandidate(candidate.id);
     const edit = LexiCompletion.apply(this.contentText, this.completionContext, candidate);
     this.pushHistory(true); this.contentText = edit.text; this.completionItems = [];
     this.scheduleSave();
     this.selectionStart = edit.cursor; this.selectionEnd = edit.cursor;
     this.restoreEditorSelection(edit.cursor, edit.cursor, edit.text, true);
+    if (ecoTool) {
+      this.openLumiKitTool(ecoTool, true);
+    }
   }
 
   private completionKey(event: KeyEvent): boolean {
@@ -993,13 +1025,105 @@ export struct NoteEditorPage {
     }
   }
 
-  private async openLumiKitTool(toolId: string): Promise<void> {
-    const uri = `lumikit://tool?id=${encodeURIComponent(toolId)}`;
+  private handleEcosystemInsert(): void {
+    if (!this.pageLoaded || !this.ecosystemInsertIncoming || this.templateMode || this.externalFileMode) { return; }
+    let payload: LexiInsertPayload;
+    try {
+      payload = JSON.parse(this.ecosystemInsertIncoming) as LexiInsertPayload;
+    } catch {
+      return;
+    }
+    if (!payload || !payload.markdown || (payload.noteId && payload.noteId !== this.note.id)) {
+      return;
+    }
+    this.ecosystemInsertIncoming = '';
+    AppStorage.setOrCreate('lexiEcosystemInsertIncoming', '');
+    this.applyIncomingEcosystemInsert(payload).catch((error: Error): void => {
+      this.toast(error.message || '插回集萤内容失败');
+    });
+  }
+
+  private async applyIncomingEcosystemInsert(payload: LexiInsertPayload): Promise<void> {
+    if (this.deferredCreation) {
+      this.deferredCreation = false;
+      await this.persistNow();
+    }
+    const resolved = await LexiShareCapture.materializeAssets(
+      this.context(),
+      this.note.vaultId,
+      this.note.projectId || '',
+      this.note.path || '',
+      payload.markdown,
+      payload.assets
+    );
+    const prefix = this.contentText.length > 0 && !this.contentText.endsWith('\n') ? '\n\n' : '';
+    this.insertSnippet(`${prefix}${resolved.trim()}\n`);
+    await this.persistNow();
+    this.toast('已从集萤插回当前笔记');
+  }
+
+  private buildCurrentExportSnapshot(): NoteItem {
+    const snapshot = JSON.parse(JSON.stringify(this.note)) as NoteItem;
+    snapshot.title = this.titleText.trim() || MarkdownEngine.displayTitle(this.note);
+    snapshot.content = this.contentText;
+    snapshot.notebook = this.notebookText;
+    return snapshot;
+  }
+
+  private async exportCurrentPdf(): Promise<void> {
+    try {
+      if (!this.externalFileMode) {
+        await this.persistNow();
+      }
+      await LexiExportService.pdf(this.context(), this.buildCurrentExportSnapshot());
+      this.toast('矢量 PDF 已导出');
+    } catch (error) {
+      this.toast((error as Error).message || '导出 PDF 失败');
+    }
+  }
+
+  private async exportCurrentPdfToLumiKit(toolId: string): Promise<void> {
+    try {
+      if (!this.externalFileMode) {
+        await this.persistNow();
+      }
+      await LexiExportService.exportPdfToLumiKit(this.context(), this.buildCurrentExportSnapshot(), toolId);
+    } catch (_) {
+      this.toast('未检测到集萤 LumiKit 2.0，请先安装或打开集萤');
+    }
+  }
+
+  private async openLumiKitTool(toolId: string, withCallback: boolean = true): Promise<void> {
+    let noteId = '';
+    const noteTitle = (this.titleText.trim() || MarkdownEngine.displayTitle(this.note)).slice(0, 80);
+    if (withCallback && !this.templateMode && !this.externalFileMode) {
+      if (this.deferredCreation) {
+        this.deferredCreation = false;
+      }
+      try { await this.persistNow(); } catch {}
+      noteId = this.note.id || '';
+      if (noteId) {
+        AppStorage.setOrCreate('lexiActiveEditorNoteId', noteId);
+      }
+    }
+    const uri = LexiEcosystemLink.lumiKitToolLaunchUri(toolId, noteId, noteTitle) ||
+      `lumikit://tool?id=${encodeURIComponent(toolId)}`;
+    const params: Record<string, Object> = {
+      'lumiToolId': toolId,
+      'lumiSourceApp': 'LexiNote'
+    };
+    if (noteId) {
+      params['lumiCallbackApp'] = 'lexinote';
+      params['lumiCallbackAction'] = 'insert';
+      params['lumiCallbackNoteId'] = noteId;
+      params['lumiCallbackNoteTitle'] = noteTitle;
+    }
     try {
       await this.context().startAbility({
         action: 'ohos.want.action.viewData',
         entities: ['entity.system.browsable'],
-        uri: uri
+        uri: uri,
+        parameters: params
       });
     } catch (_) {
       this.toast('未检测到集萤 LumiKit，请先安装或打开集萤');
@@ -1230,12 +1354,17 @@ export struct NoteEditorPage {
       this.popupAction('全文源码', (): void => { this.selectViewMode('edit'); })
       this.popupAction('源码对照', (): void => { this.selectViewMode('split'); })
       this.popupAction('导出 .md', (): void => { this.showToolsPanel = false; this.exportCurrentMarkdown(); })
+      this.popupAction('导出 PDF', (): void => { this.showToolsPanel = false; this.exportCurrentPdf(); })
       this.popupAction('系统分享', (): void => { this.showToolsPanel = false; this.shareCurrentMarkdown(); })
       if (!this.templateMode) {
         this.popupAction('版本历史', (): void => { this.showToolsPanel = false; this.openHistorySheet(false); })
         this.popupAction('词萤伴读', (): void => { this.showToolsPanel = false; this.openCurrentNoteInLexiGlow(); })
-        this.popupAction('集萤 OCR', (): void => { this.showToolsPanel = false; this.openLumiKitTool('image-ocr'); })
+        this.popupAction('集萤扫描', (): void => { this.showToolsPanel = false; this.openLumiKitTool('doc-scan', true); })
+        this.popupAction('集萤 OCR', (): void => { this.showToolsPanel = false; this.openLumiKitTool('image-ocr', true); })
+        this.popupAction('PDF 水印/签名', (): void => { this.showToolsPanel = false; this.exportCurrentPdfToLumiKit('pdf-protect'); })
+        this.popupAction('PDF 压缩', (): void => { this.showToolsPanel = false; this.exportCurrentPdfToLumiKit('pdf-compress'); })
         this.popupAction('语音 / 整理', (): void => { this.requestAssistant(); })
+        this.popupAction('朗读笔记', (): void => { this.startReadAloud(); })
         this.popupAction('转思维导图', (): void => { this.showToolsPanel = false; this.convertToMindMap(); })
         this.popupAction(this.note.favorite ? '取消收藏' : '收藏笔记', (): void => {
           this.note.favorite = !this.note.favorite; this.scheduleSave(); this.showToolsPanel = false;
@@ -1506,6 +1635,7 @@ export struct NoteEditorPage {
     this.refreshDerived();
     this.baseTitle = this.note.title; this.baseContent = this.note.content; this.savedEditRevision = this.editRevision;
     this.conflictVisible = false; this.conflictResolving = false;
+    this.handleEcosystemInsert();
     const restore = !!param && Number.isInteger(param.restoreSelectionStart) && param.restoreSelectionStart >= 0;
     this.selectionStart = restore && param ? Math.min(this.contentText.length, param.restoreSelectionStart) : this.contentText.length;
     this.selectionEnd = restore && param ? Math.max(this.selectionStart, Math.min(this.contentText.length, param.restoreSelectionEnd)) : this.selectionStart;
@@ -1617,6 +1747,7 @@ export struct NoteEditorPage {
         liveContent: this.contentText,
         hasLiveDraft: true,
         conflictMode: this.historyConflictMode,
+        showTitle: false,
         onRestored: (saved: NoteItem): void => {
           this.showHistorySheet = false;
           this.applyRestoredNote(saved, '已恢复选中版本（原版本已备份）');
@@ -1626,7 +1757,7 @@ export struct NoteEditorPage {
         },
         onClose: (): void => { this.showHistorySheet = false; }
       })
-    }.width('100%').height('100%').padding(20).backgroundColor(this.palette.surface)
+    }.width('100%').height('100%').padding({ left: 20, right: 20, top: 8, bottom: 20 }).backgroundColor(this.palette.surface)
   }
 
   private restoreRouteSelection(): void {
@@ -1658,9 +1789,51 @@ export struct NoteEditorPage {
 
   private editorHidden(): void {
     this.pageVisible = false; this.focusRevision++;
+    this.stopReadAloud();
     this.releaseContinuation();
     this.pendingToolSnippet = ''; this.pendingToolFormat = ''; this.pendingAssistantOpen = false; this.pendingAssistantSnippet = '';
     this.showToolsPanel = false; this.showAssistantPanel = false;
+  }
+
+  private readAloudActive(): boolean {
+    return this.readAloudState === 'starting' || this.readAloudState === 'speaking';
+  }
+
+  private startReadAloud(): void {
+    if (this.readAloudActive()) { return; }
+    if (!this.pageLoaded || this.templateMode || this.deferredCreation) { return; }
+    this.liveController.finishEditing();
+    const text = MarkdownEngine.readableText(this.contentText);
+    if (!text.trim()) {
+      this.toast('这篇笔记还没有可朗读的正文');
+      return;
+    }
+    this.showToolsPanel = false;
+    this.readAloudState = 'starting';
+    this.readAloudMessage = '正在准备中文离线朗读…';
+    this.readAloudProgress = 0;
+    this.readAloudTotal = 0;
+    this.readAloud.start(`${this.titleText.trim()}\n${text}`, (snapshot: LexiReadAloudSnapshot): void => {
+      if (!this.pageAttached) { return; }
+      this.readAloudState = snapshot.state;
+      this.readAloudMessage = snapshot.message;
+      this.readAloudProgress = snapshot.progress;
+      this.readAloudTotal = snapshot.total;
+      if (snapshot.state === 'error') { this.toast(snapshot.message); }
+    }).catch((): void => {
+      if (this.pageAttached) {
+        this.readAloudState = 'error';
+        this.readAloudMessage = '无法启动离线朗读';
+        this.toast('无法启动离线朗读，可继续阅读文字');
+      }
+    });
+  }
+
+  private stopReadAloud(): void {
+    if (!this.readAloudActive()) { return; }
+    if (this.readAloud) { this.readAloud.stop(); }
+    this.readAloudState = 'stopped';
+    this.readAloudMessage = '朗读已停止。';
   }
 
   private requestAssistant(): void {
@@ -1772,6 +1945,15 @@ export struct NoteEditorPage {
       }.id(`note-preview-scroll-${this.note.id}`).width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
         .enableScrollInteraction(!this.wheelZoomLock)
       this.inlineCompletion()
+      if (this.readAloudActive()) {
+        LexiReadAloudBar({
+          state: this.readAloudState,
+          message: this.readAloudMessage,
+          progress: this.readAloudProgress,
+          total: this.readAloudTotal,
+          onStop: (): void => { this.stopReadAloud(); }
+        })
+      }
       Row({ space: 6 }) {
         Button('工具', { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
           .id('note-tools-open').height(44).fontSize(14).fontColor(this.palette.brand_ink)
@@ -1863,13 +2045,14 @@ export struct NoteEditorPage {
         Column() {}.width(0).height(0)
           .bindSheet($$this.showHistorySheet, this.historySheetContent, {
             height: SheetSize.LARGE, dragBar: true, showClose: true,
+            title: { title: this.historyConflictMode ? '版本冲突对比与合并' : '版本历史与差异对比' },
             backgroundColor: this.palette.surface
           })
       }.width('100%').height('100%')
     }
     .hideBackButton(true)
-    .onShown((): void => { this.editorShown(); })
-    .onHidden((): void => { this.editorHidden(); })
+    .onShown((): void => { this.editorShown(); LexiShortcutRouter.bindReading(this.pathStack, this.toggleReadingView); })
+    .onHidden((): void => { LexiShortcutRouter.unbindReading(this.pathStack, this.toggleReadingView); this.editorHidden(); })
     .onKeyEventDispatch((event: KeyEvent): boolean => this.handleShortcut(event))
     .onBackPressed((): boolean => {
       this.leaveEditor();

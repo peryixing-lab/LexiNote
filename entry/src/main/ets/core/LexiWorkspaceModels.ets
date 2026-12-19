@@ -16,7 +16,7 @@ export class LexiWorkspaceSelection { start: number = 0; end: number = 0; }
 export class LexiWorkspaceEditorController {
   ownerId: string = '';
   flush: () => Promise<void> = async (): Promise<void> => {};
-  toggleReading: () => void = (): void => {};
+  toggleReading: () => void = (): void => { throw new Error('笔记尚未就绪，请稍后重试'); };
   format: (action: string) => void = (_action: string): void => {};
   selection: () => string = (): string => '';
   selectionRange: () => LexiWorkspaceSelection = (): LexiWorkspaceSelection => new LexiWorkspaceSelection();

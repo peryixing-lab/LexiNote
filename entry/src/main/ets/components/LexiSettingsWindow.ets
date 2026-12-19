@@ -23,6 +23,7 @@ import { LexiWorkspacePreferences } from '../core/LexiWorkspacePreferences';
 import { LexiIcon } from './LexiIcon';
 import { LexiBackHeader } from './LexiBackHeader';
 import { LexiPluginSettingsPanel } from '../plugin/ui/LexiPluginSettingsPanel';
+import { LexiWebDavSync } from '../core/LexiWebDavSync';
 
 class LexiSettingsCategory {
   id: string = '';
@@ -128,6 +129,104 @@ export struct LexiSettingsWindow {
   @State private historyPolicy: LexiHistoryRetentionPolicy = LexiNoteHistory.defaultPolicy();
   @State private historyUsage: LexiHistoryUsageSummary = new LexiHistoryUsageSummary();
   @State private historyNotice: string = '';
+  @State private webdavUrl: string = '';
+  @State private webdavUsername: string = '';
+  @State private webdavPassword: string = '';
+  @State private webdavHasPassword: boolean = false;
+  @State private webdavE2ee: boolean = false;
+  @State private webdavPassphrase: string = '';
+  @State private webdavHasPassphrase: boolean = false;
+  @State private webdavBusy: boolean = false;
+  @State private webdavStatus: string = '';
+  onWebDavSynced: () => void = (): void => {};
+
+  private async refreshWebDavConfig(): Promise<void> {
+    try {
+      const cfg = await LexiWebDavSync.loadConfig();
+      this.webdavUrl = cfg.url;
+      this.webdavUsername = cfg.username;
+      this.webdavHasPassword = cfg.hasPassword;
+      this.webdavE2ee = cfg.e2eeEnabled;
+      this.webdavHasPassphrase = cfg.hasPassphrase;
+      if (cfg.lastStatus.length > 0 && this.webdavStatus.length === 0) {
+        this.webdavStatus = cfg.lastStatus;
+      }
+    } catch {}
+  }
+
+  private async saveWebDavSettings(): Promise<void> {
+    this.webdavBusy = true;
+    try {
+      const cfg = await LexiWebDavSync.saveConfig(
+        this.webdavUrl,
+        this.webdavUsername,
+        this.webdavPassword.length > 0 ? this.webdavPassword : undefined,
+        this.webdavE2ee,
+        this.webdavPassphrase.length > 0 ? this.webdavPassphrase : undefined,
+        true
+      );
+      this.webdavUrl = cfg.url;
+      this.webdavHasPassword = cfg.hasPassword;
+      this.webdavHasPassphrase = cfg.hasPassphrase;
+      this.webdavPassword = '';
+      this.webdavPassphrase = '';
+      this.webdavStatus = '已加密保存 WebDAV 同步配置（凭据存入系统硬件密钥库）';
+    } catch (error) {
+      this.webdavStatus = (error as Error).message || '保存失败';
+    } finally {
+      this.webdavBusy = false;
+    }
+  }
+
+  private async testWebDavConnection(): Promise<void> {
+    this.webdavBusy = true;
+    this.webdavStatus = '正在测试 WebDAV 连接…';
+    try {
+      const res = await LexiWebDavSync.testConnection(
+        this.webdavUrl,
+        this.webdavUsername,
+        this.webdavPassword.length > 0 ? this.webdavPassword : undefined
+      );
+      this.webdavStatus = res.message;
+    } catch (error) {
+      this.webdavStatus = (error as Error).message || '连接测试失败';
+    } finally {
+      this.webdavBusy = false;
+    }
+  }
+
+  private async runWebDavSyncNow(): Promise<void> {
+    this.webdavBusy = true;
+    this.webdavStatus = this.webdavE2ee ? '正在执行端到端加密同步…' : '正在同步知识库…';
+    try {
+      await LexiWebDavSync.saveConfig(
+        this.webdavUrl,
+        this.webdavUsername,
+        this.webdavPassword.length > 0 ? this.webdavPassword : undefined,
+        this.webdavE2ee,
+        this.webdavPassphrase.length > 0 ? this.webdavPassphrase : undefined,
+        true
+      );
+      const vaultId = await LexiStorageService.getActiveVaultId();
+      const report = await LexiWebDavSync.syncVault(
+        this.settingsContext(),
+        vaultId,
+        this.webdavPassword.length > 0 ? this.webdavPassword : undefined,
+        this.webdavPassphrase.length > 0 ? this.webdavPassphrase : undefined
+      );
+      this.webdavPassword = '';
+      this.webdavPassphrase = '';
+      this.webdavStatus = report.message;
+      await this.refreshWebDavConfig();
+      if (report.ok) {
+        this.onWebDavSynced();
+      }
+    } catch (error) {
+      this.webdavStatus = (error as Error).message || '同步失败';
+    } finally {
+      this.webdavBusy = false;
+    }
+  }
 
   private settingsContext(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -187,6 +286,7 @@ export struct LexiSettingsWindow {
       AppStorage.setOrCreate('lexiWorkspaceOpenMode', LexiWorkspacePreferences.openMode(raw));
     }).catch((): void => { this.editorSettingError(); });
     this.refreshHistoryPolicyAndUsage().catch((): void => {});
+    this.refreshWebDavConfig().catch((): void => {});
     try {
       this.appVersion = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).versionName;
     } catch {
@@ -870,10 +970,82 @@ export struct LexiSettingsWindow {
       .backgroundColor(this.cardColor())
       .borderRadius(this.cardRadius())
 
+      this.webDavSyncSection()
       this.historyRetentionSection()
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private webDavSyncSection() {
+    Column({ space: 10 }) {
+      this.groupHeader({ text: this.tr('WebDAV 跨端同步与端到端加密（E2EE）') })
+      Column({ space: 10 }) {
+        Text(this.tr('支持坚果云、Nextcloud、群晖等标准 WebDAV 服务，与 macOS 版知萤使用统一三方合并与 AES-256-GCM 加密协议。'))
+          .fontSize(12).lineHeight(18).fontColor(this.palette.text_secondary).width('100%')
+        TextInput({ placeholder: 'WebDAV 目录地址（如 https://dav.jianguoyun.com/dav/LexiNote/）', text: this.webdavUrl })
+          .height(40).fontSize(13).borderRadius(10)
+          .backgroundColor(this.insetColor()).fontColor(this.palette.text_primary)
+          .onChange((val: string): void => { this.webdavUrl = val; })
+        Row({ space: 8 }) {
+          TextInput({ placeholder: '用户名', text: this.webdavUsername })
+            .layoutWeight(1).height(40).fontSize(13).borderRadius(10)
+            .backgroundColor(this.insetColor()).fontColor(this.palette.text_primary)
+            .onChange((val: string): void => { this.webdavUsername = val; })
+          TextInput({ placeholder: this.webdavHasPassword ? '已存应用密码（留空保持）' : '应用密码', text: this.webdavPassword })
+            .type(InputType.Password)
+            .layoutWeight(1).height(40).fontSize(13).borderRadius(10)
+            .backgroundColor(this.insetColor()).fontColor(this.palette.text_primary)
+            .onChange((val: string): void => { this.webdavPassword = val; })
+        }.width('100%')
+        Row({ space: 12 }) {
+          Column({ space: 2 }) {
+            Text(this.tr('端到端加密（PBKDF2 + AES-256-GCM）'))
+              .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.palette.text_primary)
+            Text(this.tr('开启后笔记清单与正文在上传前本地加密，服务器不可见'))
+              .fontSize(11).fontColor(this.palette.text_secondary)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Toggle({ type: ToggleType.Switch, isOn: this.webdavE2ee })
+            .selectedColor(this.palette.brand)
+            .onChange((isOn: boolean): void => { this.webdavE2ee = isOn; })
+        }.width('100%')
+        if (this.webdavE2ee) {
+          TextInput({ placeholder: this.webdavHasPassphrase ? '已存加密口令（留空保持不变）' : '输入端到端加密口令（双端须一致）', text: this.webdavPassphrase })
+            .type(InputType.Password)
+            .height(40).fontSize(13).borderRadius(10)
+            .backgroundColor(this.insetColor()).fontColor(this.palette.text_primary)
+            .onChange((val: string): void => { this.webdavPassphrase = val; })
+        }
+        Row({ space: 8 }) {
+          Button(this.tr('保存配置'), { type: ButtonType.Normal })
+            .layoutWeight(1).height(38).fontSize(12).borderRadius(10)
+            .enabled(!this.webdavBusy)
+            .backgroundColor(this.insetColor()).fontColor(this.palette.text_primary)
+            .onClick((): void => { this.saveWebDavSettings(); })
+          Button(this.tr('测试连接'), { type: ButtonType.Normal })
+            .layoutWeight(1).height(38).fontSize(12).borderRadius(10)
+            .enabled(!this.webdavBusy && this.webdavUrl.trim().length > 0)
+            .backgroundColor(this.palette.brand_soft).fontColor(this.palette.brand)
+            .onClick((): void => { this.testWebDavConnection(); })
+          Button(this.webdavBusy ? this.tr('同步中…') : this.tr('立即同步'), { type: ButtonType.Normal })
+            .layoutWeight(1).height(38).fontSize(12).fontWeight(FontWeight.Medium).borderRadius(10)
+            .enabled(!this.webdavBusy && this.webdavUrl.trim().length > 0)
+            .backgroundColor(this.palette.brand).fontColor(this.palette.inverse_text)
+            .onClick((): void => { this.runWebDavSyncNow(); })
+        }.width('100%')
+        if (this.webdavStatus.length > 0) {
+          Text(this.webdavStatus)
+            .fontSize(12).lineHeight(17).fontColor(this.palette.text_secondary)
+            .padding({ left: 10, right: 10, top: 8, bottom: 8 }).width('100%')
+            .backgroundColor(this.insetColor()).borderRadius(10)
+        }
+      }
+      .width('100%')
+      .padding(this.cardInset())
+      .backgroundColor(this.cardColor())
+      .borderRadius(this.cardRadius())
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder

@@ -7,9 +7,11 @@ import { LexiShortcutRouter } from '../core/LexiShortcutRouter';
 import { LexiAppearanceSettings } from '../core/LexiAppearanceSettings';
 import { LexiI18n } from '../core/LexiI18n';
 import { LexiMathBitmapHost } from '../components/LexiMathBitmapHost';
+import { LexiPdfExportHost } from '../components/LexiPdfExportHost';
 import { PluginManager, PluginUiBridge } from '../plugin/core/PluginManager';
 import { PluginKeyboardFocus } from '../plugin/core/PluginKeyboardFocus';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { accessibility } from '@kit.AccessibilityKit';
 import { CustomTheme, curves, LengthMetrics, uiMaterial } from '@kit.ArkUI';
 import { LexiDesktopWorkspace } from '../components/LexiDesktopWorkspace';
@@ -44,7 +46,7 @@ import { LexiContinuationReceiver } from '../core/LexiContinuationReceiver';
 import { LexiContinuationSession } from '../core/LexiContinuationSession';
 import { LexiLiveMarkdown } from '../core/LexiLiveMarkdown';
 import { LexiLinkActions } from '../core/LexiLinkActions';
-import { LexiShareDraft } from '../core/LexiShareContent';
+import { LexiInsertPayload, LexiShareDraft } from '../core/LexiShareContent';
 import { LexiShareCapture } from '../core/LexiShareCapture';
 import { LexiStorageService } from '../core/LexiStorageService';
 import { LexiFolderStore } from '../core/LexiFolderStore';
@@ -76,6 +78,7 @@ struct Index {
   }
 
   @StorageProp('lexiMathBitmapNeeded') private mathBitmapNeeded: boolean = false;
+  @StorageProp('lexiPdfExportNeeded') private pdfExportNeeded: boolean = false;
   @StorageProp('lexiPluginRuntimeNeeded') private pluginRuntimeNeeded: boolean = false;
   @StorageProp('lexiPluginRuntimeState') @Watch('pluginRuntimeReady') private pluginRuntimeState: string = 'absent';
   @StorageProp('lexiPluginRevision') @Watch('pluginRevisionChanged') private pluginRevision: number = 0;
@@ -84,6 +87,7 @@ struct Index {
   @StorageProp('lexiFormLaunch') @Watch('nativeLaunchChanged') private formLaunch: string = '';
   @StorageProp('lexiDeepLinkLaunch') @Watch('nativeLaunchChanged') private deepLinkLaunch: string = '';
   @StorageProp('lexiExternalMarkdownIncoming') @Watch('nativeLaunchChanged') private externalMarkdownIncoming: string = '';
+  @StorageProp('lexiEcosystemInsertIncoming') @Watch('nativeLaunchChanged') private ecosystemInsertIncoming: string = '';
   private handlingNativeLaunch: boolean = false;
   private nativeLaunchAgain: boolean = false;
   @StorageProp('lexiTopInset') titleTopInset: number = 0;
@@ -174,23 +178,41 @@ struct Index {
       colors: { compBackgroundGray: this.palette.background }
     };
   }
+  private titleChipMaterialKey: string = '';
+  private titleChipMaterialCache: uiMaterial.ImmersiveMaterial | undefined = undefined;
+  private dockMaterialKey: string = '';
+  private dockMaterialCache: uiMaterial.ImmersiveMaterial | undefined = undefined;
+
   private titleActiveChipMaterial(): uiMaterial.ImmersiveMaterial {
-    return new uiMaterial.ImmersiveMaterial({
+    const key: string = `${this.palette.title_chip_active}|${this.palette.dock_light}`;
+    if (this.titleChipMaterialCache && this.titleChipMaterialKey === key) {
+      return this.titleChipMaterialCache;
+    }
+    this.titleChipMaterialKey = key;
+    this.titleChipMaterialCache = new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
       materialColor: this.palette.title_chip_active,
       interactive: true,
       applyShadow: true,
       lightEffect: { color: this.palette.dock_light }
     });
+    return this.titleChipMaterialCache;
   }
+
   private dockMaterial(): uiMaterial.ImmersiveMaterial {
-    return new uiMaterial.ImmersiveMaterial({
+    const key: string = `${this.palette.dock_surface}|${this.palette.dock_light}`;
+    if (this.dockMaterialCache && this.dockMaterialKey === key) {
+      return this.dockMaterialCache;
+    }
+    this.dockMaterialKey = key;
+    this.dockMaterialCache = new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.THIN,
       materialColor: this.palette.dock_surface,
       interactive: true,
       applyShadow: true,
       lightEffect: { color: this.palette.dock_light }
     });
+    return this.dockMaterialCache;
   }
   private readonly tabSpring: curves.ICurve = LexiMotion.spring();
   private pathStack: NavPathStack = new NavPathStack();
@@ -200,7 +222,11 @@ struct Index {
   };
 
   aboutToAppear(): void {
-    try { this.immersiveSupported = uiMaterial.isImmersiveMaterialSupported(); } catch { this.immersiveSupported = false; }
+    try {
+      this.immersiveSupported = deviceInfo.apiAvailable('26.0.0') && uiMaterial.isImmersiveMaterialSupported();
+    } catch {
+      this.immersiveSupported = false;
+    }
     this.pathStack.setInterception({
       willShow: (_from: NavDestinationContext | NavBar, to: NavDestinationContext | NavBar,
         _operation: NavigationOperation, _isAnimated: boolean) => {
@@ -453,7 +479,8 @@ struct Index {
 
   private nativeLaunchChanged(): void {
     if (!this.ready) { return; }
-    if (!this.continuationIncoming && !this.formLaunch && !this.deepLinkLaunch && !this.externalMarkdownIncoming) { return; }
+    if (!this.continuationIncoming && !this.formLaunch && !this.deepLinkLaunch &&
+      !this.externalMarkdownIncoming && !this.ecosystemInsertIncoming) { return; }
     if (this.handlingNativeLaunch) { this.nativeLaunchAgain = true; return; }
     this.handleNativeLaunches().catch((): void => { this.toast('系统入口暂时不可用，请从应用内重试'); });
   }
@@ -464,6 +491,29 @@ struct Index {
     try {
       do {
         this.nativeLaunchAgain = false;
+        if (this.ecosystemInsertIncoming) {
+          const rawInsert = this.ecosystemInsertIncoming;
+          try {
+            const payload = JSON.parse(rawInsert) as LexiInsertPayload;
+            const activeNoteId = AppStorage.get<string>('lexiActiveEditorNoteId') || '';
+            if (!payload.noteId || payload.noteId !== activeNoteId) {
+              this.ecosystemInsertIncoming = '';
+              AppStorage.setOrCreate('lexiEcosystemInsertIncoming', '');
+              const updated = await LexiShareCapture.applyInsertToStoredNote(this.context(), payload);
+              if (updated) {
+                await this.refresh();
+                this.openNote(updated.id);
+                this.toast('已将集萤内容插回笔记');
+              } else {
+                this.toast('未找到目标笔记，请先打开一篇笔记');
+              }
+            }
+          } catch (error) {
+            this.ecosystemInsertIncoming = '';
+            AppStorage.setOrCreate('lexiEcosystemInsertIncoming', '');
+            this.toast((error as Error).message || '插回集萤内容失败');
+          }
+        }
         if (this.externalMarkdownIncoming) {
           const raw = this.externalMarkdownIncoming;
           this.externalMarkdownIncoming = '';
@@ -1710,6 +1760,7 @@ struct Index {
       onExportMarkdown: (): void => { this.exportMarkdown(); },
       onImportFiles: (): void => { this.importFiles(); },
       onRebuildIndex: (): void => { this.rebuildIndex(); },
+      onWebDavSynced: (): void => { this.rebuildIndex(); },
       onOpenHelp: (): void => { this.closeSettings(); this.openHelp(); },
       onOpenTrash: (): void => { this.closeSettings(); this.openTrash(); },
       onShowInfo: (title: string, msg: string): void => { this.information(title, msg); },
@@ -1806,6 +1857,7 @@ struct Index {
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       }
       if (this.mathBitmapNeeded) { LexiMathBitmapHost() }
+      if (this.pdfExportNeeded) { LexiPdfExportHost() }
       LexiContextActionHost({ onOpen: (id: string, mode: string): void => { this.openContextContent(id, mode); },
         onSearch: (target: LexiContextTarget): void => { this.searchContext(target); } })
       Column().width(0).height(0)

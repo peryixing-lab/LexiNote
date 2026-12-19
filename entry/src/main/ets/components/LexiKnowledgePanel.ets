@@ -45,7 +45,7 @@ export struct LexiKnowledgePanel {
   private async loadPanel(): Promise<void> {
     if (!this.command) { return; }
     this.message = ''; this.inputText = ''; this.secondaryText = ''; this.panelQuery = ''; this.editingRecord = '';
-    this.panelTitle = this.command.startsWith('bookmark') ? '书签' : this.command.startsWith('database') ? '数据库' : '笔记工具';
+    this.panelTitle = this.command.startsWith('bookmark') ? '书签' : this.command.startsWith('database') ? '数据库' : this.command === 'history' ? '版本历史与差异对比' : '笔记工具';
     this.noteRows = (await LexiStorageService.getNotes(this.vaultId)).filter((note: NoteItem): boolean => note.trashedAt === 0);
     if (this.command.startsWith('bookmark')) {
       if (this.command === 'bookmark-remove') {
@@ -148,10 +148,23 @@ export struct LexiKnowledgePanel {
   @Builder
   private panelContent() {
     Column({ space: 10 }) {
-      Text(this.panelTitle).fontSize(20).fontWeight(FontWeight.Bold).width('100%')
       if (this.message) { Text(this.message).fontSize(12).width('100%') }
-      TextInput({ text: this.panelQuery, placeholder: '搜索' }).height(36).onChange((text: string): void => { this.panelQuery = text; })
-      Scroll() {
+      if (this.command === 'history') {
+        LexiHistoryPanel({
+          openSignal: this.requestRevision,
+          noteId: this.noteId,
+          hasLiveDraft: false,
+          conflictMode: false,
+          showTitle: false,
+          onRestored: (saved: NoteItem): void => {
+            this.onSaved(saved);
+            this.message = '已恢复选中版本，原版本已保留在历史记录中';
+          },
+          onClose: (): void => { this.panelOpen = false; }
+        }).layoutWeight(1)
+      } else {
+        TextInput({ text: this.panelQuery, placeholder: '搜索' }).height(36).onChange((text: string): void => { this.panelQuery = text; })
+        Scroll() {
         Column({ space: 10 }) {
           if (this.command.startsWith('bookmark')) {
             if (this.command === 'bookmark-search') {
@@ -218,18 +231,6 @@ export struct LexiKnowledgePanel {
               }); })
               Button('返回数据库列表').onClick((): void => { this.activeDatabase = new LexiDatabaseCollection(); })
             }
-          } else if (this.command === 'history') {
-            LexiHistoryPanel({
-              openSignal: this.requestRevision,
-              noteId: this.noteId,
-              hasLiveDraft: false,
-              conflictMode: false,
-              onRestored: (saved: NoteItem): void => {
-                this.onSaved(saved);
-                this.message = '已恢复选中版本，原版本已保留在历史记录中';
-              },
-              onClose: (): void => { this.panelOpen = false; }
-            }).height(520)
           } else if (this.command.startsWith('compose-') || this.command === 'tags-list' || this.command === 'properties-all') {
             ForEach(this.noteRows.filter((note: NoteItem): boolean => (!this.command.startsWith('compose-') || note.id !== this.noteId) && (note.title + note.tags.join(' ')).includes(this.panelQuery)), (note: NoteItem) => {
               Button(MarkdownEngine.displayTitle(note) + (this.command === 'tags-list' ? ' · ' + note.tags.join(' ') : this.command === 'properties-all' ? ' · ' + note.properties.map((prop: NoteProperty): string => prop.key + ': ' + prop.propValue).join(' ') : ''))
@@ -243,12 +244,13 @@ export struct LexiKnowledgePanel {
             Button('保存').enabled(!this.saving).onClick((): void => { this.submitNote(); })
           }
         }.width('100%').alignItems(HorizontalAlign.Start)
-      }.width('100%').layoutWeight(1)
-    }.width('100%').height('100%').padding(20).backgroundColor(this.palette.surface)
+        }.width('100%').layoutWeight(1)
+      }
+    }.width('100%').height('100%').padding({ left: 20, right: 20, top: 8, bottom: 20 }).backgroundColor(this.palette.surface)
   }
   build() {
     Column() {}.width(0).height(0).bindSheet($$this.panelOpen, this.panelContent, {
-      height: SheetSize.LARGE, showClose: true, dragBar: true, backgroundColor: this.palette.surface
+      height: SheetSize.LARGE, showClose: true, dragBar: true, title: { title: this.panelTitle }, backgroundColor: this.palette.surface
     })
   }
 }

@@ -1680,6 +1680,8 @@ function createContext(options) {
 
   const commandMap = new Map();
   const handlersByEvent = new Map();
+  const aiStreamListeners = new Map();
+  let aiStreamSeq = 0;
   const disposables = [];
 
   function log(level, message) {
@@ -1861,6 +1863,17 @@ function createContext(options) {
       await rpc('vault.deleteText', { vaultId, fileId: ref.id });
       mirror.removeById(ref.id);
       return null;
+    },
+    async semanticSearch(query, limit) {
+      const text = typeof query === 'string' ? query.trim() : '';
+      if (text.length === 0) {
+        return [];
+      }
+      const cap = typeof limit === 'number' && isFinite(limit)
+        ? Math.max(1, Math.min(20, Math.floor(limit)))
+        : 8;
+      const list = await rpc('vault.semanticSearch', { vaultId, query: text, limit: cap });
+      return Array.isArray(list) ? list : [];
     }
   });
 
@@ -1992,6 +2005,16 @@ function createContext(options) {
   Object.freeze(commands);
 
   function dispatchEvent(event, payload, meta) {
+    if (event === 'ai.stream' && isPlainObject(payload) && typeof payload.streamId === 'string') {
+      const streamCb = aiStreamListeners.get(payload.streamId);
+      if (typeof streamCb === 'function') {
+        try {
+          streamCb(payload);
+        } catch (error) {
+          log('error', `流式回调失败：${rawErrorMessage(error)}`);
+        }
+      }
+    }
     const entries = handlersByEvent.get(event);
     if (!entries || entries.size === 0) {
       return 0;
@@ -2127,6 +2150,47 @@ function createContext(options) {
     }
   });
 
+  const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+  const ALLOWED_REASONING_EFFORTS = new Set(['off', 'low', 'medium', 'high']);
+  const MAX_IMAGES_PER_MESSAGE = 4;
+  const MAX_IMAGE_BASE64_LEN = 2800000;
+
+  function normalizeAiImage(image, index) {
+    if (!isPlainObject(image)) {
+      throw createError(ERROR_CODES.INVALID_ARGUMENT, `images[${index}] 必须是对象`);
+    }
+    let mimeType = typeof image.mimeType === 'string' ? image.mimeType.trim().toLowerCase() : '';
+    let data = typeof image.data === 'string' ? image.data.trim() : '';
+    if (data.startsWith('data:')) {
+      const comma = data.indexOf(',');
+      if (comma > 5) {
+        const header = data.slice(5, comma);
+        const semi = header.indexOf(';');
+        const inferredMime = (semi >= 0 ? header.slice(0, semi) : header).trim().toLowerCase();
+        if (!mimeType && inferredMime) { mimeType = inferredMime; }
+        data = data.slice(comma + 1).trim();
+      }
+    }
+    if (mimeType === 'image/jpg') { mimeType = 'image/jpeg'; }
+    if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+      throw createError(ERROR_CODES.INVALID_ARGUMENT, `images[${index}].mimeType 不支持：${mimeType || '(空)'}`);
+    }
+    if (data.length === 0 || data.length > MAX_IMAGE_BASE64_LEN) {
+      throw createError(ERROR_CODES.INVALID_ARGUMENT, `images[${index}].data 为空或超过体积上限`);
+    }
+    const out = { mimeType, data };
+    if (typeof image.name === 'string' && image.name.trim().length > 0) {
+      out.name = image.name.trim().slice(0, 120);
+    }
+    return out;
+  }
+
+  function normalizeReasoningEffort(value) {
+    if (typeof value !== 'string') { return ''; }
+    const cleaned = value.trim().toLowerCase();
+    return ALLOWED_REASONING_EFFORTS.has(cleaned) ? cleaned : '';
+  }
+
   /** Validates one chat message and strips anything the host cannot serialize. */
   function normalizeAiMessage(message, index) {
     if (!isPlainObject(message)) {
@@ -2140,6 +2204,9 @@ function createContext(options) {
       role,
       content: typeof message.content === 'string' ? message.content : ''
     };
+    if (role === 'user' && Array.isArray(message.images) && message.images.length > 0) {
+      normalized.images = message.images.slice(0, MAX_IMAGES_PER_MESSAGE).map(normalizeAiImage);
+    }
     if (role === 'assistant' && Array.isArray(message.toolCalls)) {
       normalized.toolCalls = message.toolCalls.map(function (call, position) {
         if (!isPlainObject(call) || typeof call.name !== 'string' || call.name.length === 0) {
@@ -2239,7 +2306,85 @@ function createContext(options) {
       if (typeof request.temperature === 'number' && isFinite(request.temperature)) {
         params.temperature = request.temperature;
       }
+      const effort = normalizeReasoningEffort(request.reasoningEffort);
+      if (effort.length > 0) {
+        params.reasoningEffort = effort;
+      }
       return rpc('ai.chat', params, AI_TIMEOUT_MS);
+    },
+    async chatStream(request, onChunk) {
+      assertActive();
+      if (!isPlainObject(request) || !Array.isArray(request.messages) || request.messages.length === 0) {
+        throw createError(ERROR_CODES.INVALID_ARGUMENT, 'ai.chatStream 需要 { messages: [...] }');
+      }
+      const callback = typeof onChunk === 'function'
+        ? onChunk
+        : (typeof request.onChunk === 'function' ? request.onChunk : null);
+      aiStreamSeq += 1;
+      const streamId = typeof request.streamId === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(request.streamId.trim())
+        ? request.streamId.trim()
+        : `s_${Date.now()}_${aiStreamSeq}`;
+      const baseParams = {
+        messages: request.messages.map(normalizeAiMessage),
+        tools: Array.isArray(request.tools) ? request.tools.map(normalizeAiTool) : []
+      };
+      if (typeof request.maxTokens === 'number' && isFinite(request.maxTokens)) {
+        baseParams.maxTokens = Math.floor(request.maxTokens);
+      }
+      if (typeof request.temperature === 'number' && isFinite(request.temperature)) {
+        baseParams.temperature = request.temperature;
+      }
+      const effort = normalizeReasoningEffort(request.reasoningEffort);
+      if (effort.length > 0) {
+        baseParams.reasoningEffort = effort;
+      }
+      const streamParams = Object.assign({ streamId }, baseParams);
+      if (callback) {
+        aiStreamListeners.set(streamId, callback);
+      }
+      try {
+        return await rpc('ai.chatStream', streamParams, AI_TIMEOUT_MS);
+      } catch (error) {
+        const code = error && typeof error.code === 'string' ? error.code : '';
+        if (code === ERROR_CODES.UNSUPPORTED_API) {
+          const reply = await rpc('ai.chat', baseParams, AI_TIMEOUT_MS);
+          if (callback && reply && typeof reply === 'object') {
+            try {
+              if (typeof reply.reasoning === 'string' && reply.reasoning.length > 0) {
+                callback({ streamId, kind: 'reasoning', reasoning: reply.reasoning });
+              }
+              if (typeof reply.text === 'string' && reply.text.length > 0) {
+                callback({ streamId, kind: 'text', text: reply.text });
+              }
+              if (reply.usage && typeof reply.usage === 'object') {
+                callback({ streamId, kind: 'usage', usage: reply.usage });
+              }
+              callback({ streamId, kind: 'done', finishReason: reply.finishReason || 'stop' });
+            } catch (_cbError) {
+              // Callback failures must not mask a valid fallback reply.
+            }
+          }
+          return reply;
+        }
+        throw error;
+      } finally {
+        aiStreamListeners.delete(streamId);
+      }
+    },
+    async cancel(streamId) {
+      if (typeof streamId !== 'string' || streamId.trim().length === 0) {
+        return { cancelled: false, streamId: '' };
+      }
+      const cleanId = streamId.trim();
+      try {
+        return await rpc('ai.cancel', { streamId: cleanId }, 10000);
+      } catch (error) {
+        const code = error && typeof error.code === 'string' ? error.code : '';
+        if (code === ERROR_CODES.UNSUPPORTED_API) {
+          return { cancelled: false, streamId: cleanId };
+        }
+        throw error;
+      }
     }
   });
 
@@ -2447,6 +2592,11 @@ function createContext(options) {
     }
     commandMap.clear();
     handlersByEvent.clear();
+    const activeStreams = Array.from(aiStreamListeners.keys());
+    for (let index = 0; index < activeStreams.length; index += 1) {
+      quietRpc('ai.cancel', { streamId: activeStreams[index] });
+    }
+    aiStreamListeners.clear();
     const remainingViews = Array.from(viewRegistry.keys());
     for (let index = 0; index < remainingViews.length; index += 1) {
       quietRpc('views.unregister', { id: remainingViews[index] });

@@ -14,7 +14,7 @@ const { createRuntime, makeFile } = require('./lib/js-runtime-harness.cjs');
 const { createSandbox } = require('./lib/plugin-sandbox.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
-const HARNESS_DIR = process.env.LEXINOTE_HARNESS_DIR || path.resolve(ROOT, '../lexinote-Harness');
+const HARNESS_DIR = process.env.LEXINOTE_HARNESS_DIR || path.resolve(ROOT, '../plugins/harness');
 const DIST_SOURCE = fs.readFileSync(path.join(HARNESS_DIR, 'dist/main.js'), 'utf8');
 const MANIFEST = JSON.parse(fs.readFileSync(path.join(HARNESS_DIR, 'manifest.json'), 'utf8'));
 

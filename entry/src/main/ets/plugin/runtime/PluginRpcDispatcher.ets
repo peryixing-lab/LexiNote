@@ -9,6 +9,7 @@ import {
   NoteItem
 } from '../../core/LexiModels';
 import { LexiStorageService } from '../../core/LexiStorageService';
+import { LexiSemanticIndex } from '../../core/LexiSemanticIndex';
 import { MarkdownEngine } from '../../core/MarkdownEngine';
 import { LexiAppearanceSettings } from '../../core/LexiAppearanceSettings';
 import { LexiEditorSettings } from '../../core/LexiEditorSettings';
@@ -32,6 +33,7 @@ import {
   PluginRenameParams,
   PluginRpcMethod,
   PluginRpcRequest,
+  PluginSemanticSearchParams,
   PluginSettingsParams,
   PluginStorageParams,
   PluginViewParams,
@@ -81,6 +83,7 @@ export class PluginSession {
  */
 export class PluginRpcDispatcher {
   private static context: common.Context | undefined = undefined;
+  private static streamSeq: number = 0;
 
   static setContext(context: common.Context): void {
     PluginRpcDispatcher.context = context;
@@ -244,6 +247,15 @@ export class PluginRpcDispatcher {
       }
       session.ui.refreshWorkspace();
       return 'null';
+    }
+    if (request.method === PluginRpcMethod.VAULT_SEMANTIC_SEARCH) {
+      const params = PluginSemanticSearchParams.from(request.params);
+      const vaultId = PluginRpcDispatcher.resolveVault(session, params.vaultId);
+      if (params.query.length === 0) { return '[]'; }
+      await LexiVaultAdapter.assertVault(vaultId);
+      await LexiPathRegistry.ensureFresh(vaultId);
+      const hits = await LexiSemanticIndex.searchVault(vaultId, params.query, params.limit);
+      return JSON.stringify(hits);
     }
     throw PluginErrors.raise(PluginErrorCode.UNSUPPORTED_API, request.method);
   }
@@ -616,6 +628,22 @@ export class PluginRpcDispatcher {
     }
     if (request.method === PluginRpcMethod.AI_CONFIGURE) {
       return PluginAiService.configureFor(pluginId, request.params);
+    }
+    if (request.method === PluginRpcMethod.AI_CANCEL) {
+      return PluginAiService.cancelFor(pluginId, request.params);
+    }
+    if (request.method === PluginRpcMethod.AI_CHAT_STREAM) {
+      return PluginAiService.chatStreamFor(pluginId, request.params, (chunkJson: string): void => {
+        PluginRpcDispatcher.streamSeq += 1;
+        session.emitToRuntime(JSON.stringify({
+          protocol: 1,
+          type: 'event',
+          pluginId: session.pluginId,
+          event: 'ai.stream',
+          seq: PluginRpcDispatcher.streamSeq,
+          payload: chunkJson
+        }));
+      });
     }
     return PluginAiService.chatFor(pluginId, request.params);
   }

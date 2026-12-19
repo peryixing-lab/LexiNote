@@ -12,6 +12,7 @@ import {
   UnlinkedMention
 } from '../core/LexiModels';
 import { LexiRelations, RelatedContent } from '../core/LexiRelations';
+import { LexiGraphFilter, LexiGraphFilterOptions, LexiGraphFilterResult } from '../core/LexiGraphFilter';
 import { MarkdownEngine } from '../core/MarkdownEngine';
 import { LexiGraphView } from './LexiGraphView';
 import { LexiIcon } from './LexiIcon';
@@ -95,6 +96,7 @@ export struct LexiExploreTab {
   @State private showAllMentions: boolean = false;
   @State private showUnconnectedOnly: boolean = false;
   @State private showAllUnconnected: boolean = false;
+  @State private hopDepth: number = 0;
   @State private cachedContents: GraphNode[] = [];
   @State private cachedChoices: GraphNode[] = [];
   @State private cachedConnected: GraphNode[] = [];
@@ -129,16 +131,34 @@ export struct LexiExploreTab {
     this.unconnectedList = LexiRelations.unconnectedNotes(this.notes, this.links);
   }
 
+  private filteredGraph(): LexiGraphFilterResult {
+    const opts = new LexiGraphFilterOptions();
+    opts.selectedId = this.selectedGraphId;
+    opts.maxHops = this.selectedGraphId.length > 0 ? this.hopDepth : 0;
+    opts.orphansOnly = this.showUnconnectedOnly;
+    return LexiGraphFilter.filter(this.graphNodes, this.graphEdges, opts);
+  }
+
   private displayGraphNodes(): GraphNode[] {
-    if (!this.showUnconnectedOnly) {
-      return this.graphNodes;
+    if (this.showUnconnectedOnly) {
+      return this.graphNodes.filter((node: GraphNode): boolean =>
+        node.kind === 'note' && LexiRelations.isNoteUnconnected(node.id, this.links));
     }
-    return this.graphNodes.filter((node: GraphNode): boolean =>
-      node.kind === 'note' && LexiRelations.isNoteUnconnected(node.id, this.links));
+    return this.filteredGraph().nodes;
   }
 
   private displayGraphEdges(): GraphEdge[] {
-    return this.showUnconnectedOnly ? [] : this.graphEdges;
+    return this.showUnconnectedOnly ? [] : this.filteredGraph().edges;
+  }
+
+  private displayGraphHighlights(): string[] {
+    return this.showUnconnectedOnly ? [] : this.filteredGraph().highlightedIds;
+  }
+
+  private hopDepthLabel(): string {
+    if (this.hopDepth === 1) { return this.tr('1 跳'); }
+    if (this.hopDepth === 2) { return this.tr('2 跳'); }
+    return this.tr('全图');
   }
 
   private openPreview(previewKey: string, rawTarget: string, toggle: boolean): void {
@@ -339,6 +359,16 @@ export struct LexiExploreTab {
         }
         Blank()
         if (this.selectedGraphId) {
+          Button(this.hopDepthLabel(), { type: ButtonType.Normal })
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .fontSize(11)
+            .borderRadius(999)
+            .backgroundColor(this.hopDepth > 0 ? this.palette.brand : this.palette.brand_soft)
+            .fontColor(this.hopDepth > 0 ? this.palette.inverse_text : this.palette.brand)
+            .onClick((): void => {
+              this.hopDepth = (this.hopDepth + 1) % 3;
+            })
           Button(this.graphScope === 'local' ? this.tr('查看全部') : this.tr('只看这篇'), { buttonStyle: ButtonStyleMode.TEXTUAL })
             .height(44).fontSize(12).fontColor(this.palette.brand)
             .onClick(() => { this.onSetScope(this.graphScope === 'local' ? 'global' : 'local'); })
@@ -347,7 +377,8 @@ export struct LexiExploreTab {
           .height(44).fontSize(12).fontColor(this.palette.brand).bindMenu(this.graphOptions)
       }.width('100%')
       LexiGraphView({ nodes: this.displayGraphNodes(), edges: this.displayGraphEdges(), selectedId: this.selectedGraphId,
-        graphHeight: this.isWide ? 380 : 220, onSelect: (id: string): void => { this.select(id); } })
+        highlightIds: this.displayGraphHighlights(),
+        graphHeight: this.isWide ? 290 : 220, onSelect: (id: string): void => { this.select(id); } })
       if (this.selected()) {
         Row({ space: 10 }) {
           Text(this.selected()?.label ?? '').fontSize(14).fontWeight(FontWeight.Medium).maxLines(1)

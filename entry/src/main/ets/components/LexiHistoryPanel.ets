@@ -27,6 +27,7 @@ export struct LexiHistoryPanel {
   @Prop liveContent: string = '';
   @Prop hasLiveDraft: boolean = false;
   @Prop conflictMode: boolean = false;
+  @Prop showTitle: boolean = true;
   onRestored: (note: NoteItem) => void = (_note: NoteItem): void => {};
   onConflictResolve: (resolution: string) => void = (_resolution: string): void => {};
   onClose: () => void = (): void => {};
@@ -213,8 +214,10 @@ export struct LexiHistoryPanel {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
         Column({ space: 3 }) {
-          Text(this.conflictMode ? '版本冲突对比与合并' : '版本历史与差异对比')
-            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.palette.text_primary)
+          if (this.showTitle) {
+            Text(this.conflictMode ? '版本冲突对比与合并' : '版本历史与差异对比')
+              .fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.palette.text_primary)
+          }
           Text(`共 ${this.revisions.length} 个快照 · 已用 ${LexiNoteHistory.formatBytes(this.totalHistoryBytes)}（默认保留 ${this.policy.maxAgeDays} 天 / 单篇上限 ${this.policy.maxCountPerNote} 条 · ${LexiNoteHistory.formatBytes(this.policy.maxBytesPerNote)}）`)
             .fontSize(11).fontColor(this.palette.text_secondary).maxLines(2)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
@@ -227,7 +230,7 @@ export struct LexiHistoryPanel {
             .enabled(!this.busy && !!this.noteId)
             .onClick((): void => { this.createManualCheckpoint(); })
         }
-      }.width('100%')
+      }.width('100%').alignItems(VerticalAlign.Center)
 
       if (this.feedback.length > 0) {
         Text(this.feedback)

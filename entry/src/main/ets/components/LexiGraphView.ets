@@ -10,6 +10,7 @@ export struct LexiGraphView {
   @Prop @Watch('redraw') nodes: GraphNode[] = [];
   @Prop @Watch('redraw') edges: GraphEdge[] = [];
   @Prop @Watch('redraw') selectedId: string = '';
+  @Prop @Watch('redraw') highlightIds: string[] = [];
   @StorageProp('lexiColorMode') @Watch('redraw') colorMode: number = -1;
   @Prop graphHeight: number = 340;
   onSelect: (id: string) => void = (_id: string): void => {};
@@ -70,7 +71,10 @@ export struct LexiGraphView {
     for (const node of this.nodes) { this.nodeIndex.set(node.id, node); }
     ctx.clearRect(0, 0, this.canvasWidth, this.canvasHeight);
     const edgeColor = this.color(this.palette.text_secondary, 0.28);
+    const dimEdgeColor = this.color(this.palette.text_secondary, 0.12);
     const focusEdge = this.color(this.palette.brand, 0.85);
+    const highlightSet = new Set<string>(this.highlightIds);
+    const hasHighlight = highlightSet.size > 0;
     for (let i = 0; i < this.edges.length; i++) {
       const edge = this.edges[i];
       const a = this.find(edge.sourceId);
@@ -79,9 +83,10 @@ export struct LexiGraphView {
         continue;
       }
       const focused = this.selectedId.length > 0 && (edge.sourceId === this.selectedId || edge.targetId === this.selectedId);
+      const inEgo = !hasHighlight || (highlightSet.has(edge.sourceId) && highlightSet.has(edge.targetId));
       ctx.beginPath();
       ctx.lineWidth = focused ? 2 : 1.1;
-      ctx.strokeStyle = focused ? focusEdge : edgeColor;
+      ctx.strokeStyle = focused ? focusEdge : (inEgo ? edgeColor : dimEdgeColor);
       ctx.setLineDash(edge.kind === 'link' ? [] : [4, 4]);
       ctx.moveTo(this.px(a), this.py(a));
       ctx.lineTo(this.px(b), this.py(b));
@@ -89,6 +94,7 @@ export struct LexiGraphView {
     }
     ctx.setLineDash([]);
     const labelColor = this.color(this.palette.text_primary, 0.88);
+    const dimLabelColor = this.color(this.palette.text_secondary, 0.35);
     const ringColor = this.color(this.palette.brand_soft);
     const showAllLabels = this.nodes.length <= 26;
     for (let i = 0; i < this.nodes.length; i++) {
@@ -97,6 +103,7 @@ export struct LexiGraphView {
       const y = this.py(node);
       const r = this.radius(node);
       const selected = node.id === this.selectedId;
+      const dimmed = hasHighlight && !highlightSet.has(node.id);
       if (selected) {
         ctx.beginPath();
         ctx.fillStyle = ringColor;
@@ -104,13 +111,13 @@ export struct LexiGraphView {
         ctx.fill();
       }
       ctx.beginPath();
-      ctx.fillStyle = this.nodeColor(node);
+      ctx.fillStyle = dimmed ? this.color(this.palette.text_secondary, 0.28) : this.nodeColor(node);
       ctx.arc(x, y, r, 0, Math.PI * 2);
       ctx.fill();
       if (showAllLabels || selected || node.degree >= 3) {
         const label = node.label.length > 12 ? node.label.slice(0, 12) + '…' : node.label;
         ctx.font = selected ? 'bold 12vp sans-serif' : '11vp sans-serif';
-        ctx.fillStyle = labelColor;
+        ctx.fillStyle = dimmed ? dimLabelColor : labelColor;
         ctx.textAlign = 'center';
         ctx.fillText(label, x, y + r + 14);
       }

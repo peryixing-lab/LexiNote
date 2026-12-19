@@ -5,6 +5,8 @@ struct LexiQuickCard {
   @LocalStorageProp('noteCount') private cardNoteCount: number = 0;
   @LocalStorageProp('statusText') private cardStatusText: string = '打开应用以同步本机笔记';
   @LocalStorageProp('dailyNoteId') private cardDailyNoteId: string = '';
+  @LocalStorageProp('reviewImageKey') private cardImageKey: string = '';
+  @LocalStorageProp('reviewImageAlt') private cardImageAlt: string = '';
 
   private openAction(action: string, noteId: string = ''): void {
     postCardAction(this, {
@@ -18,6 +20,11 @@ struct LexiQuickCard {
     Column({ space: 6 }) {
       Row() {
         Text('知萤 · 灵感').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary')).layoutWeight(1)
+        if (this.cardImageKey) {
+          Image(`memory://${this.cardImageKey}`)
+            .width(34).height(34).objectFit(ImageFit.Cover).borderRadius(8)
+            .accessibilityText(this.cardImageAlt ? `配图：${this.cardImageAlt}` : '笔记配图')
+        }
         Text(`${this.cardNoteCount} 篇`).fontSize(10).fontColor($r('app.color.text_secondary'))
       }.width('100%')
       Text(this.cardStatusText).fontSize(11).lineHeight(15).fontColor($r('app.color.text_secondary'))

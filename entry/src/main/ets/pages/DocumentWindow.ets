@@ -1,5 +1,6 @@
 import { LexiTheme, LexiThemePalette } from '../core/LexiTheme';
 import { LexiMathBitmapHost } from '../components/LexiMathBitmapHost';
+import { LexiPdfExportHost } from '../components/LexiPdfExportHost';
 import { common } from '@kit.AbilityKit';
 import { LexiAppearanceSettings } from '../core/LexiAppearanceSettings';
 import { LexiWorkspaceEditor } from '../components/LexiWorkspaceEditor';
@@ -14,6 +15,7 @@ import { LexiSharableNoteSnapshot, LexiShareService } from '../core/LexiShareSer
 struct DocumentWindow {
   @StorageProp('lexiThemePalette') private palette: LexiThemePalette = LexiTheme.current();
   @StorageProp('lexiMathBitmapNeeded') private mathBitmapNeeded: boolean = false;
+  @StorageProp('lexiPdfExportNeeded') private pdfExportNeeded: boolean = false;
   @LocalStorageProp('documentNoteId') private documentId: string = '';
   @StorageProp('lexiWorkspaceRevision') @Watch('refresh') private revision: number = 0;
   @State private windowWidth: number = 900;
@@ -103,6 +105,7 @@ struct DocumentWindow {
         return false;
       })
       if (this.mathBitmapNeeded) { LexiMathBitmapHost() }
+      if (this.pdfExportNeeded) { LexiPdfExportHost() }
     }.width('100%').height('100%')
   }
 }

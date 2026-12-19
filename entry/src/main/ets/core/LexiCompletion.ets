@@ -55,13 +55,65 @@ export class LexiCompletion {
     const tag = /(?:^|\s)#([\u4e00-\u9fffA-Za-z0-9_\/-]{0,48})$/.exec(before);
     if (tag && !/^\s*#{1,6}\s/.test(before.substring(before.lastIndexOf('\n') + 1))) {
       result.kind = 'tag'; result.query = tag[1]; result.start = start - tag[1].length - 1; result.end = start;
+      return result;
+    }
+    const linePrefix = before.substring(before.lastIndexOf('\n') + 1);
+    const slash = /(?:^|\s)\/([A-Za-z0-9\u4e00-\u9fff_-]{0,24})$/.exec(linePrefix);
+    if (slash && !/https?:\/\/\S*$/.test(linePrefix)) {
+      result.kind = 'slash';
+      result.query = slash[1];
+      result.start = start - slash[1].length - 1;
+      result.end = start;
     }
     return result;
+  }
+
+  private static slashCandidates(query: string): LexiCompletionCandidate[] {
+    const today = new Date();
+    const pad = (n: number): string => n < 10 ? `0${n}` : `${n}`;
+    const dateStr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
+    const defs: string[][] = [
+      ['slash-h1', '/h1 一级标题', 'Markdown 标题', '# '],
+      ['slash-h2', '/h2 二级标题', 'Markdown 章节标题', '## '],
+      ['slash-h3', '/h3 三级标题', 'Markdown 小节标题', '### '],
+      ['slash-todo', '/todo 待办清单', '插入可勾选任务项', '- [ ] '],
+      ['slash-code', '/code 代码块', '插入多行代码围栏', '```ts\n\n```'],
+      ['slash-math', '/math 块级公式', '插入 LaTeX 公式块', '$$\n\n$$'],
+      ['slash-mermaid', '/mermaid 流程图', '插入离线 Mermaid 图表', '```mermaid\nflowchart TD\n  A[开始] --> B[处理] --> C[完成]\n```'],
+      ['slash-table', '/table 表格', '插入 2 列表格', '| 列 1 | 列 2 |\n| --- | --- |\n| 内容 | 内容 |'],
+      ['slash-callout', '/callout 提示块', '插入高亮 Callout', '> [!NOTE] 提示\n> '],
+      ['slash-quote', '/quote 引用块', '插入引用段落', '> '],
+      ['slash-hr', '/hr 分隔线', '插入水平分隔线', '\n---\n'],
+      ['slash-footnote', '/footnote 脚注', '插入脚注引用与定义', '[^1]\n\n[^1]: '],
+      ['slash-embed', '/embed 嵌入笔记', '跨笔记嵌入引用 ![[笔记]]', '![[]]'],
+      ['slash-date', '/date 今日日期', `插入 ${dateStr}`, dateStr],
+      ['slash-lumikit-scan', '/scan 集萤文档扫描', '调用集萤扫描文档并插回当前笔记', ''],
+      ['slash-lumikit-ocr', '/ocr 集萤 OCR 识字', '调用集萤识别图片文字并插回当前笔记', '']
+    ];
+    const q = query.trim().toLowerCase();
+    const out: LexiCompletionCandidate[] = [];
+    for (let i = 0; i < defs.length; i++) {
+      const row = defs[i];
+      if (q.length > 0 && !row[1].toLowerCase().includes(q) && !row[2].toLowerCase().includes(q) && !row[0].includes(q)) {
+        continue;
+      }
+      const c = new LexiCompletionCandidate();
+      c.id = row[0];
+      c.label = row[1];
+      c.detail = row[2];
+      c.insertion = row[3];
+      out.push(c);
+      if (out.length >= 8) { break; }
+    }
+    return out;
   }
 
   static candidates(context: LexiCompletionContext, notes: NoteItem[], currentId: string): LexiCompletionCandidate[] {
     const results: LexiCompletionCandidate[] = [];
     const query = context.query.trim().toLowerCase();
+    if (context.kind === 'slash') {
+      return LexiCompletion.slashCandidates(query);
+    }
     if (context.kind === 'heading') {
       const note = notes.find((n: NoteItem): boolean => n.trashedAt === 0 &&
         (context.noteName ? n.id === context.noteName || n.title.trim().toLowerCase() === context.noteName.toLowerCase() : n.id === currentId));
@@ -103,10 +155,16 @@ export class LexiCompletion {
     return results;
   }
 
+  static ecosystemToolForCandidate(candidateId: string): string {
+    if (candidateId === 'slash-lumikit-scan') { return 'doc-scan'; }
+    if (candidateId === 'slash-lumikit-ocr') { return 'image-ocr'; }
+    return '';
+  }
+
   static apply(text: string, context: LexiCompletionContext, candidate: LexiCompletionCandidate): LexiCompletionEdit {
     const edit = new LexiCompletionEdit();
     let end = context.end;
-    if (context.kind !== 'tag' && text.substring(end, end + 2) === ']]') { end += 2; }
+    if (context.kind !== 'tag' && context.kind !== 'slash' && text.substring(end, end + 2) === ']]') { end += 2; }
     edit.text = text.substring(0, context.start) + candidate.insertion + text.substring(end);
     edit.cursor = context.start + candidate.insertion.length;
     return edit;

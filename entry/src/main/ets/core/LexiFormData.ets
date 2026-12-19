@@ -22,6 +22,14 @@ export class LexiFormSnapshot {
   reviewNoteId: string = '';
   reviewTitle: string = '';
   reviewSnippet: string = '';
+  imagePath: string = '';
+  imageBase: string = '';
+  imageAlt: string = '';
+}
+
+class LexiFormImage {
+  path: string = '';
+  alt: string = '';
 }
 
 export class LexiFormRequest {
@@ -34,7 +42,8 @@ export class LexiFormRequest {
   requestId: string = '';
 }
 
-// Only primitive fields are bound to the sandboxed ArkTS card pages.
+// Primitive fields are bound to the sandboxed ArkTS card pages; formImages is the
+// reserved Form Kit channel for a local image descriptor.
 export class LexiFormBinding {
   taskStatus: string = '点选待办即可保存';
   vaultId: string = '';
@@ -57,6 +66,9 @@ export class LexiFormBinding {
   reviewNoteId: string = '';
   reviewTitle: string = '回顾旧笔记';
   reviewSnippet: string = '积累笔记后，在这里重新遇见旧想法。';
+  reviewImageKey: string = '';
+  reviewImageAlt: string = '';
+  formImages: Record<string, number> = {};
 }
 
 export class LexiFormData {
@@ -64,6 +76,52 @@ export class LexiFormData {
 
   private static title(note: NoteItem): string {
     return note.title.trim() || LexiFrontmatter.parse(note.content).body.replace(/^[#>*\-\s]+/, '').trim().slice(0, 30) || '未命名笔记';
+  }
+
+  private static localImage(path: string): boolean {
+    const clean = path.split(/[?#]/)[0].trim();
+    if (!clean || clean.startsWith('/') || clean.includes('\\') || /[\u0000-\u001f]/.test(clean) ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:/.test(clean)) {
+      return false;
+    }
+    return /\.(?:png|jpe?g|webp|bmp|gif)$/i.test(clean);
+  }
+
+  private static imageOf(note: NoteItem): LexiFormImage | undefined {
+    const body = LexiFrontmatter.parse(note.content).body
+      .replace(/```[\s\S]*?```/g, '').replace(/~~~[\s\S]*?~~~/g, '');
+    const markdown = /!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g;
+    let match: RegExpExecArray | null = markdown.exec(body);
+    while (match) {
+      if (LexiFormData.localImage(match[2])) {
+        const image = new LexiFormImage();
+        image.path = match[2].split(/[?#]/)[0].trim(); image.alt = (match[1] || note.title).trim().slice(0, 60);
+        return image;
+      }
+      match = markdown.exec(body);
+    }
+    const embed = /!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g;
+    match = embed.exec(body);
+    while (match) {
+      const target = match[1].trim();
+      if (LexiFormData.localImage(target)) {
+        const image = new LexiFormImage();
+        image.path = target.split(/[?#]/)[0].trim(); image.alt = (match[2] || note.title).trim().slice(0, 60);
+        return image;
+      }
+      match = embed.exec(body);
+    }
+    return undefined;
+  }
+
+  /** Card cover belongs strictly to the displayed review note so image and title never diverge. */
+  private static attachImage(snapshot: LexiFormSnapshot, review: NoteItem | undefined): void {
+    if (!review) { return; }
+    const image = LexiFormData.imageOf(review);
+    if (!image) { return; }
+    snapshot.imagePath = image.path;
+    snapshot.imageBase = review.path || '';
+    snapshot.imageAlt = image.alt;
   }
 
   private static taskRows(note: NoteItem): LexiFormTask[] {
@@ -103,15 +161,17 @@ export class LexiFormData {
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const older = active.filter((note: NoteItem): boolean => note.id !== snapshot.dailyNoteId && note.createdAt < today &&
       LexiFrontmatter.parse(note.content).body.trim().length > 0).sort((first: NoteItem, second: NoteItem): number => first.id.localeCompare(second.id));
+    let review: NoteItem | undefined = undefined;
     if (older.length > 0) {
       let seed = 0; const key = `${snapshot.dateKey}:${vaultId}`;
       for (let index = 0; index < key.length; index++) { seed = (seed * 31 + key.charCodeAt(index)) >>> 0; }
-      const review = older[seed % older.length]; snapshot.reviewNoteId = review.id;
+      review = older[seed % older.length]; snapshot.reviewNoteId = review.id;
       snapshot.reviewTitle = LexiFormData.title(review);
       snapshot.reviewSnippet = LexiFrontmatter.parse(review.content).body.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
         (_match: string, target: string, display: string): string => display || target)
         .replace(/^[#>*\-\s]+/gm, '').replace(/\s+/g, ' ').trim().slice(0, 100);
     }
+    LexiFormData.attachImage(snapshot, review);
     return snapshot;
   }
 
@@ -122,6 +182,10 @@ export class LexiFormData {
       typeof snapshot.dailyNoteId !== 'string' || !Number.isInteger(snapshot.pendingCount) || snapshot.pendingCount < 0 ||
       !Array.isArray(snapshot.tasks) || snapshot.tasks.length > 2 || typeof snapshot.reviewNoteId !== 'string' ||
       typeof snapshot.reviewTitle !== 'string' || typeof snapshot.reviewSnippet !== 'string') { throw new Error('卡片快照格式无效'); }
+    // Older snapshots predate the card cover and remain readable.
+    if (typeof snapshot.imagePath !== 'string') { snapshot.imagePath = ''; }
+    if (typeof snapshot.imageBase !== 'string') { snapshot.imageBase = ''; }
+    if (typeof snapshot.imageAlt !== 'string') { snapshot.imageAlt = ''; }
     for (const task of snapshot.tasks) {
       if (!task || !LexiFormData.validId(task.noteId) || !Number.isInteger(task.lineIndex) || task.lineIndex < 0 ||
         typeof task.text !== 'string' || typeof task.expectedLine !== 'string' || task.expectedLine.length > 4000 || typeof task.checked !== 'boolean') {
@@ -152,6 +216,7 @@ export class LexiFormData {
     }
     if (snapshot.reviewNoteId) {
       result.reviewNoteId = snapshot.reviewNoteId; result.reviewTitle = snapshot.reviewTitle; result.reviewSnippet = snapshot.reviewSnippet;
+      result.reviewImageAlt = snapshot.imageAlt;
     }
     return result;
   }

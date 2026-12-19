@@ -50,7 +50,7 @@ export class MarkdownEngine {
       protectedCursor = token.end;
     }
     protectedText += text.substring(protectedCursor);
-    const pattern = /`([^`]+)`|\[\[([^\[\]]+)\]\]|\[([^\]]+)\]\(([^\s)]+)(?:\s+"[^"]*")?\)|\*\*([^*]+)\*\*|__([^_]+)__|==([^=]+)==|~~([^~]+)~~|\*([^*\n]+)\*|_([^_\n]+)_|<mark data-color="(red|orange|yellow|green|blue|purple)">([^<]+)<\/mark>/g;
+    const pattern = /`([^`]+)`|\[\^([A-Za-z0-9_-]{1,32})\]|\[\[([^\[\]]+)\]\]|\[([^\]]+)\]\(([^\s)]+)(?:\s+"[^"]*")?\)|\*\*([^*]+)\*\*|__([^_]+)__|==([^=]+)==|~~([^~]+)~~|\*([^*\n]+)\*|_([^_\n]+)_|<mark data-color="(red|orange|yellow|green|blue|purple)">([^<]+)<\/mark>/g;
     let cursor = 0;
     let match: RegExpExecArray | null = pattern.exec(protectedText);
     while (match !== null) {
@@ -64,23 +64,25 @@ export class MarkdownEngine {
       if (match[1]) {
         segment.kind = 'code'; segment.text = raw.substring(1, raw.length - 1);
       } else if (match[2]) {
+        segment.kind = 'footnote'; segment.target = match[2]; segment.text = `[${match[2]}]`;
+      } else if (match[3]) {
         const parts = raw.substring(2, raw.length - 2).split('|');
         segment.kind = 'link'; segment.target = parts[0].trim();
         segment.text = parts.length > 1 ? parts.slice(1).join('|').trim() : segment.target;
-      } else if (match[3]) {
-        segment.kind = 'url'; segment.text = raw.substring(1, 1 + match[3].length); segment.target = match[4];
-      } else if (match[5] || match[6]) {
+      } else if (match[4]) {
+        segment.kind = 'url'; segment.text = raw.substring(1, 1 + match[4].length); segment.target = match[5];
+      } else if (match[6] || match[7]) {
         segment.kind = 'bold'; segment.text = raw.substring(2, raw.length - 2); contentOffset++;
-      } else if (match[7]) {
-        segment.kind = 'highlight'; segment.text = raw.substring(2, raw.length - 2); contentOffset++;
       } else if (match[8]) {
+        segment.kind = 'highlight'; segment.text = raw.substring(2, raw.length - 2); contentOffset++;
+      } else if (match[9]) {
         segment.kind = 'strike'; segment.text = raw.substring(2, raw.length - 2); contentOffset++;
-      } else if (match[11]) {
-        segment.kind = 'highlight'; segment.target = match[11]; segment.text = match[12]; contentOffset = match.index + raw.indexOf('>') + 1;
+      } else if (match[12]) {
+        segment.kind = 'highlight'; segment.target = match[12]; segment.text = match[13]; contentOffset = match.index + raw.indexOf('>') + 1;
       } else {
         segment.kind = 'italic'; segment.text = raw.substring(1, raw.length - 1);
       }
-      if (segment.kind !== 'code' && segment.kind !== 'link' && segment.kind !== 'url' && LexiMathSyntax.hasMath(segment.text)) {
+      if (segment.kind !== 'code' && segment.kind !== 'link' && segment.kind !== 'url' && segment.kind !== 'footnote' && LexiMathSyntax.hasMath(segment.text)) {
         MarkdownEngine.appendMathSpans(spans, segment.text, contentOffset, segment.kind);
       } else {
         spans.push(segment);
@@ -311,6 +313,31 @@ export class MarkdownEngine {
       const displaySuffix = pipeParts.length > 1 ? `|${pipeParts.slice(1).join('|')}` : '';
       return `[[${cleanNew}${anchorSuffix}${displaySuffix}]]`;
     });
+  }
+
+  /** Plain, speakable text for read-aloud. Code, images and formulas stay out of the narration. */
+  static readableText(markdown: string): string {
+    const paragraphs: string[] = [];
+    for (const block of MarkdownEngine.parseBlocks(markdown)) {
+      if (block.kind === 'hr' || block.kind === 'code' || block.kind === 'formula' ||
+        block.kind === 'image' || block.kind === 'embed') {
+        continue;
+      }
+      let text = block.text;
+      if (block.kind === 'table') {
+        text = MarkdownEngine.tableData(block).rows
+          .map((row: string[]): string => row.join('，')).join('；');
+      } else if (block.kind === 'todo') {
+        text = `${block.checked ? '已完成，' : '待办，'}${text}`;
+      } else if (block.kind === 'ordered') {
+        text = `第 ${block.meta} 项，${text}`;
+      }
+      const plain = MarkdownEngine.inlineSpans(text)
+        .map((span: LexiMarkdownInlineSpan): string => span.kind === 'math' || span.kind === 'math-display' ? '公式' : span.text)
+        .join('').replace(/\s+/g, ' ').trim();
+      if (plain.length > 0) { paragraphs.push(plain); }
+    }
+    return paragraphs.join('\n');
   }
 
   static displayTitle(note: NoteItem): string {
@@ -559,6 +586,7 @@ export class MarkdownEngine {
       const ordered = /^(\d{1,9})[.)]\s+(.+)$/.exec(trimmed);
       const image = /^!\[([^\]]*)\]\((<[^>]+>|[^)]+?)(?:\s+"[^"]*")?\)$/.exec(trimmed);
       const embed = /^!\[\[([^\[\]]+)\]\]$/.exec(trimmed);
+      const footnoteDef = /^\[\^([A-Za-z0-9_-]{1,32})\]:\s*(.+)$/.exec(trimmed);
       const separator = i + 1 < lines.length ? MarkdownEngine.splitTableRow(lines[i + 1]) : [];
       if (trimmed.includes('|') && separator.length > 0 && separator.every((cell: string): boolean => /^:?-{3,}:?$/.test(cell))) {
         const table = new LexiMarkdownTable();
@@ -592,6 +620,10 @@ export class MarkdownEngine {
         block.kind = /\.(?:png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(embed[1].split('|')[0].trim()) ? 'image' : 'embed';
         block.meta = embed[1].split('|')[0].trim();
         block.text = embed[1].split('|').slice(1).join('|').trim() || block.meta;
+      } else if (footnoteDef) {
+        block.kind = 'footnote-def';
+        block.meta = footnoteDef[1];
+        block.text = footnoteDef[2].trim();
       } else if (ordered) {
         block.kind = 'ordered'; block.meta = ordered[1]; block.text = ordered[2];
       } else if (/^[-*+]\s+\[[xX]\](?:\s|$)/.test(trimmed)) {
@@ -632,6 +664,63 @@ export class MarkdownEngine {
       i++;
     }
     return blocks;
+  }
+
+  /** Resolves `![[note]]` or `![[note#heading]]` transclusion with cycle protection (max depth 3). */
+  static resolveTransclusion(
+    rawTarget: string,
+    notes: NoteItem[],
+    visitedIds: Set<string> = new Set<string>(),
+    depth: number = 0
+  ): string {
+    if (depth > 3) { return '（嵌入层级过深，已停止展开）'; }
+    const clean = rawTarget.replace(/^!\[\[|\]\]$/g, '').split('|')[0].trim();
+    const hashIdx = clean.indexOf('#');
+    const noteName = (hashIdx >= 0 ? clean.slice(0, hashIdx) : clean).trim();
+    const anchor = (hashIdx >= 0 ? clean.slice(hashIdx + 1) : '').trim();
+    const lowerName = noteName.toLowerCase();
+    const target = notes.find((n: NoteItem): boolean =>
+      n.trashedAt === 0 && (n.id === noteName || n.title.trim().toLowerCase() === lowerName)
+    );
+    if (!target) {
+      return `未找到可嵌入的笔记：${noteName}`;
+    }
+    if (visitedIds.has(target.id)) {
+      return `检测到循环嵌入（[[${target.title}]]），已跳过。`;
+    }
+    const nextVisited = new Set<string>(visitedIds);
+    nextVisited.add(target.id);
+    const body = MarkdownEngine.parseFrontmatter(target.content || '').body;
+    if (anchor.length > 0) {
+      const lines = body.replace(/\r\n/g, '\n').split('\n');
+      const normAnchor = anchor.toLowerCase().replace(/\s+/g, '-');
+      let startIdx = -1;
+      let startLevel = 6;
+      for (let i = 0; i < lines.length; i++) {
+        const hm = /^(#{1,6})\s+(.+?)\s*$/.exec(lines[i].trim());
+        if (hm) {
+          const title = hm[2].trim();
+          if (title.toLowerCase() === anchor.toLowerCase() || title.toLowerCase().replace(/\s+/g, '-') === normAnchor) {
+            startIdx = i + 1;
+            startLevel = hm[1].length;
+            break;
+          }
+        }
+      }
+      if (startIdx >= 0) {
+        const sectionLines: string[] = [];
+        for (let i = startIdx; i < lines.length; i++) {
+          const hm = /^(#{1,6})\s+/.exec(lines[i].trim());
+          if (hm && hm[1].length <= startLevel) { break; }
+          sectionLines.push(lines[i]);
+        }
+        const excerpt = sectionLines.join('\n').trim();
+        return excerpt.length > 0 ? excerpt.slice(0, 1200) : `章节「${anchor}」暂无正文`;
+      }
+      return `在「${target.title}」中未找到章节「${anchor}」`;
+    }
+    const trimmed = body.trim();
+    return trimmed.length > 0 ? trimmed.slice(0, 1200) : '（目标笔记暂无内容）';
   }
 
   static computeMindMapLayout(doc: MindMapDoc): MindMapNode[] {

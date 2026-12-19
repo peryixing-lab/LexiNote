@@ -5,6 +5,7 @@ import { LexiI18n } from '../core/LexiI18n';
 import { LexiWorkspaceInspectorSnapshot } from '../core/LexiWorkspaceModels';
 import { LexiLinkCandidate, NoteItem, NoteLink, NoteProperty, OutlineHeading } from '../core/LexiModels';
 import { LexiLinkPreviewButton } from './LexiLinkPreviewCard';
+import { LexiRailIconButton } from './LexiRailIconButton';
 import { PluginRuntimeController, PluginRuntimeHost } from '../plugin/runtime/PluginRuntimeHost';
 import { PluginManager } from '../plugin/core/PluginManager';
 import { PluginRecord, PluginState } from '../plugin/model/PluginModels';
@@ -319,33 +320,44 @@ export struct LexiWorkspaceRightSidebar {
       Scroll() {
         Row({ space: 4 }) {
           if (this.harnessRecord()) {
-              Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-                Image($r('app.media.ic_star_muted')).supportSvg2(true).colorFilter(this.palette.text_secondary).width(18).height(18).draggable(false)
-              }.id('workspace-right-harness-tab').width(30).height(30).padding(6).borderRadius(LexiTokens.RADIUS_XS)
-                .accessibilityText('Harness')
-                .backgroundColor(this.selectedMode === 'plugin:' + HARNESS_PLUGIN_ID
-                  ? this.palette.workspace_selection : Color.Transparent)
-                .animation(LexiMotion.param(LexiMotion.DUR_FAST, LexiMotion.easeOut()))
-                .onClick((): void => {
+              LexiRailIconButton({
+                buttonId: 'workspace-right-harness-tab',
+                iconKind: 'media',
+                mediaRes: $r('app.media.ic_star_muted'),
+                iconSize: 18,
+                buttonSize: 30,
+                selected: this.selectedMode === 'plugin:' + HARNESS_PLUGIN_ID,
+                tooltip: 'Harness',
+                tooltipPlacement: Placement.Bottom,
+                action: (): void => {
                   const record = this.harnessRecord();
                   if (record) { this.selectPlugin(record); }
-                })
+                }
+              })
             }
-            Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-              Image($r('app.media.ic_sidebar_outline')).supportSvg2(true).colorFilter(this.palette.text_secondary).width(18).height(18).draggable(false)
-            }.id('workspace-right-outline-tab').width(30).height(30).padding(6).borderRadius(LexiTokens.RADIUS_XS)
-              .accessibilityText(this.tr('大纲'))
-              .backgroundColor(this.selectedMode.indexOf('plugin:') !== 0 ? this.palette.workspace_selection : Color.Transparent)
-              .animation(LexiMotion.param(LexiMotion.DUR_FAST, LexiMotion.easeOut()))
-              .onClick((): void => { this.onSelectMode('outline'); })
+            LexiRailIconButton({
+              buttonId: 'workspace-right-outline-tab',
+              iconKind: 'media',
+              mediaRes: $r('app.media.ic_sidebar_outline'),
+              iconSize: 18,
+              buttonSize: 30,
+              selected: this.selectedMode.indexOf('plugin:') !== 0,
+              tooltip: this.tr('大纲'),
+              tooltipPlacement: Placement.Bottom,
+              action: (): void => { this.onSelectMode('outline'); }
+            })
             ForEach(this.otherPlugins(), (record: PluginRecord) => {
-              Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-                Image(this.pluginIcon(record)).supportSvg2(true).colorFilter(this.palette.text_secondary).width(18).height(18).draggable(false)
-              }.id('workspace-right-plugin-' + record.id).width(30).height(30).padding(6).borderRadius(LexiTokens.RADIUS_XS)
-                .accessibilityText(record.name || record.id)
-                .backgroundColor(this.selectedMode === 'plugin:' + record.id ? this.palette.workspace_selection : Color.Transparent)
-                .animation(LexiMotion.param(LexiMotion.DUR_FAST, LexiMotion.easeOut()))
-                .onClick((): void => { this.selectPlugin(record); })
+              LexiRailIconButton({
+                buttonId: 'workspace-right-plugin-' + record.id,
+                iconKind: 'media',
+                mediaRes: this.pluginIcon(record),
+                iconSize: 18,
+                buttonSize: 30,
+                selected: this.selectedMode === 'plugin:' + record.id,
+                tooltip: record.name || record.id,
+                tooltipPlacement: Placement.Bottom,
+                action: (): void => { this.selectPlugin(record); }
+              })
             }, (record: PluginRecord): string => record.id)
         }.height(48).padding({ left: 12, right: 12 }).alignItems(VerticalAlign.Center)
       }.id('workspace-right-toolbar').width('100%').height(48).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)

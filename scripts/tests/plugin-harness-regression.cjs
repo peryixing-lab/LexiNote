@@ -5,7 +5,7 @@ const path = require('node:path');
 const { createRuntime, makeFile } = require('./lib/js-runtime-harness.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
-const HARNESS_DIR = process.env.LEXINOTE_HARNESS_DIR || path.resolve(ROOT, '../lexinote-Harness');
+const HARNESS_DIR = process.env.LEXINOTE_HARNESS_DIR || path.resolve(ROOT, '../plugins/harness');
 const SOURCE = fs.readFileSync(path.join(HARNESS_DIR, 'dist/main.js'), 'utf8');
 const MANIFEST = JSON.parse(fs.readFileSync(path.join(HARNESS_DIR, 'manifest.json'), 'utf8'));
 const PLUGIN_ID = MANIFEST.id;
@@ -77,8 +77,16 @@ function sendText(value) {
     const boot = await handle.boot(bootPayload(file));
     eq(boot.ok, true, 'boot succeeds');
     eq(boot.warnings, [], 'manifest is accepted without warnings');
-    eq(runtime.__inspect().commands.sort(), ['harness-new-session', 'harness-open', 'harness-organize-active'],
-      'three commands registered');
+    eq(runtime.__inspect().commands.sort(), [
+      'harness-ask-selection',
+      'harness-inline-explain',
+      'harness-inline-polish',
+      'harness-inline-summarize',
+      'harness-inline-translate',
+      'harness-new-session',
+      'harness-open',
+      'harness-organize-active'
+    ], 'eight Harness 2.0 commands registered');
     const views = host.calls.filter((call) => call.method === 'views.register');
     eq(views.length, 1, 'one view declared');
     eq(views[0].params.id, 'harness', 'view id');

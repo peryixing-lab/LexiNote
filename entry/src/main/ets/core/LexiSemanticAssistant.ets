@@ -38,7 +38,7 @@ class LexiSemanticTask {
  */
 export class LexiSemanticAssistant {
   private static nativeBusy: boolean = false;
-  private static readonly candidateLimit: number = 24;
+  private static readonly candidateLimit: number = 120;
   private static readonly timeoutMs: number = 12000;
   private static readonly minimumSimilarity: number = 0.62;
   private pending: LexiSemanticTask | undefined = undefined;
@@ -178,9 +178,17 @@ export class LexiSemanticAssistant {
       if (task.settled) { return; }
       await model.loadModel();
       if (task.settled) { return; }
-      const batch: string[] = [query].concat(candidates.map((candidate: LexiSemanticCandidate): string => candidate.text));
-      const vectors: number[][] = await model.getEmbedding(batch);
-      if (!task.settled) { this.settle(task, LexiSemanticAssistant.ranked(content, candidates, vectors)); }
+      const queryVectors: number[][] = await model.getEmbedding([query]);
+      if (!queryVectors || queryVectors.length === 0) { throw new Error('empty-query-embedding'); }
+      const allVectors: number[][] = [queryVectors[0]];
+      const batchSize = 24;
+      for (let offset = 0; offset < candidates.length; offset += batchSize) {
+        if (task.settled) { return; }
+        const slice = candidates.slice(offset, offset + batchSize);
+        const vecs: number[][] = await model.getEmbedding(slice.map((c: LexiSemanticCandidate): string => c.text));
+        for (let j = 0; j < vecs.length; j++) { allVectors.push(vecs[j]); }
+      }
+      if (!task.settled) { this.settle(task, LexiSemanticAssistant.ranked(content, candidates, allVectors)); }
     } catch {
       this.settle(task, LexiSemanticAssistant.result('unavailable',
         '设备本地语义模型暂不可用，已保留规则匹配；未尝试下载模型或使用联网服务。', task.candidateCount));

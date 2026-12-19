@@ -20,6 +20,8 @@ struct LexiTodayCard {
   @LocalStorageProp('reviewNoteId') private cardReviewNoteId: string = '';
   @LocalStorageProp('reviewTitle') private cardReviewTitle: string = '回顾旧笔记';
   @LocalStorageProp('reviewSnippet') private cardReviewSnippet: string = '积累笔记后，在这里重新遇见旧想法。';
+  @LocalStorageProp('reviewImageKey') private cardImageKey: string = '';
+  @LocalStorageProp('reviewImageAlt') private cardImageAlt: string = '';
 
   private openAction(action: string, noteId: string): void {
     postCardAction(this, {
@@ -88,10 +90,15 @@ struct LexiTodayCard {
         Button() {
           Column({ space: 6 }) {
             Text('随机回顾').fontSize(11).fontColor($r('app.color.brand_ink')).width('100%')
+            if (this.cardImageKey) {
+              Image(`memory://${this.cardImageKey}`)
+                .width('100%').height(74).objectFit(ImageFit.Cover).borderRadius(8)
+                .accessibilityText(this.cardImageAlt ? `配图：${this.cardImageAlt}` : '笔记配图')
+            }
             Text(this.cardReviewTitle).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
             Text(this.cardReviewSnippet).fontSize(11).lineHeight(16).fontColor($r('app.color.text_secondary'))
-              .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+              .maxLines(this.cardImageKey ? 2 : 3).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
           }.width('100%').alignItems(HorizontalAlign.Start)
         }.layoutWeight(1).height('100%').padding(0).backgroundColor(Color.Transparent).borderRadius(4)
           .enabled(this.cardReviewNoteId.length > 0)

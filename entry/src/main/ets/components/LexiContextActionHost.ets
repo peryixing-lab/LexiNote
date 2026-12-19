@@ -273,7 +273,22 @@ export struct LexiContextActionHost {
   private panel() {
     if (this.phase === 'rename' || this.phase === 'new-folder') { this.nameForm(); } else {
     Column({ space: 16 }) {
-      Scroll() {
+      if (this.phase === 'history') {
+        LexiHistoryPanel({
+          openSignal: this.historySignal,
+          noteId: this.target.id,
+          hasLiveDraft: false,
+          conflictMode: false,
+          showTitle: false,
+          onRestored: (_saved: NoteItem): void => {
+            this.notify();
+            this.showPanel = false;
+            this.toast('已恢复，恢复前的内容已保留在历史中');
+          },
+          onClose: (): void => { this.showPanel = false; }
+        }).layoutWeight(1)
+      } else {
+        Scroll() {
         Column({ space: 12 }) {
           if (this.phase === 'rename' || this.phase === 'new-folder') {
             TextInput({ text: this.nameText, placeholder: '请输入名称' }).id('context-name-input').height(48).width('100%')
@@ -301,22 +316,10 @@ export struct LexiContextActionHost {
                   if (this.phase === 'location') { this.showPanel = false; this.onOpen(note.id, 'tab'); } else { this.selectedNote = note.id; this.getUIContext().getFocusController().clearFocus(); }
                 })
             }, (note: NoteItem): string => `${note.id}-${note.updatedAt}`)
-          } else if (this.phase === 'history') {
-            LexiHistoryPanel({
-              openSignal: this.historySignal,
-              noteId: this.target.id,
-              hasLiveDraft: false,
-              conflictMode: false,
-              onRestored: (_saved: NoteItem): void => {
-                this.notify();
-                this.showPanel = false;
-                this.toast('已恢复，恢复前的内容已保留在历史中');
-              },
-              onClose: (): void => { this.showPanel = false; }
-            }).height(540)
           }
         }.width('100%')
       }.width('100%').layoutWeight(1).align(Alignment.Top)
+      }
       if (this.message) { Text(this.message).fontSize(13).fontColor(this.palette.error).width('100%'); }
       if (this.phase !== 'location' && this.phase !== 'history') {
         Button(this.working ? '正在处理…' : this.phase === 'history' ? '恢复此版本' : this.phase === 'merge' ? '确认合并' : '确定', { type: ButtonType.Normal })

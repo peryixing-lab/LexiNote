@@ -63,9 +63,22 @@ eq(PluginRpcMethod.capabilityOf('vault.readText'), 'vault.read', 'read maps to v
 eq(PluginRpcMethod.capabilityOf('vault.writeText'), 'vault.write', 'write maps to vault.write');
 eq(PluginRpcMethod.capabilityOf('editor.replaceAll'), 'editor.write', 'editor write');
 eq(PluginRpcMethod.capabilityOf('storage.set'), 'plugin.storage', 'storage');
+eq(PluginRpcMethod.capabilityOf('ai.chatStream'), 'ai.inference', 'ai stream maps to ai.inference');
+eq(PluginRpcMethod.capabilityOf('ai.cancel'), 'ai.inference', 'ai cancel maps to ai.inference');
 eq(PluginRpcMethod.capabilityOf('plugin.ping'), '', 'ping needs no capability');
 ok(!PluginRpcMethod.known('eval'), 'no eval method exists');
 ok(PluginRpcMethod.ALL.every((method) => !method.includes('invoke')), 'no generic invoke method exists');
+
+// 3b. Neutral TypeScript contract list stays in exact sync with PluginContracts.ets.
+const neutralTypesSource = fs.readFileSync(
+  path.resolve(__dirname, '../../packages/plugin-contracts/src/types.ts'),
+  'utf8'
+);
+const listBlock = neutralTypesSource.match(/export const SUPPORTED_RPC_METHODS[\s\S]*?\[([\s\S]*?)\]\s*as const/);
+ok(Boolean(listBlock), 'types.ts exports SUPPORTED_RPC_METHODS');
+const tsMethods = [...listBlock[1].matchAll(/'([^']+)'/g)].map((m) => m[1]).sort();
+const arkMethods = [...PluginRpcMethod.ALL].sort();
+eq(tsMethods, arkMethods, 'packages/plugin-contracts/src/types.ts matches PluginContracts.ets');
 console.log('PASS the method table is a closed whitelist with a total capability mapping');
 
 // 4. Responses round-trip.

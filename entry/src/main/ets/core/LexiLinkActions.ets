@@ -1,9 +1,26 @@
-import { common } from '@kit.AbilityKit';
+import { common, Want } from '@kit.AbilityKit';
 import { NoteItem, UnlinkedMention } from './LexiModels';
 import { LexiCompletion } from './LexiCompletion';
 import { LexiStorageService } from './LexiStorageService';
 
 export class LexiLinkActions {
+  /** Opens an external web or ecosystem link, falling back when a handler omits browsable. */
+  static async openExternal(context: common.UIAbilityContext, uri: string): Promise<void> {
+    const browsableWant: Want = {
+      action: 'ohos.want.action.viewData',
+      entities: ['entity.system.browsable'],
+      uri: uri
+    };
+    try {
+      await context.startAbility(browsableWant);
+      return;
+    } catch {}
+    await context.startAbility({
+      action: 'ohos.want.action.viewData',
+      uri: uri
+    });
+  }
+
   static async establishMention(context: common.UIAbilityContext, mention: UnlinkedMention): Promise<NoteItem> {
     const source = await LexiStorageService.getNoteById(mention.sourceId);
     const target = await LexiStorageService.getNoteById(mention.targetId);

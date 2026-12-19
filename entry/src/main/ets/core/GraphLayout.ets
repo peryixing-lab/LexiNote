@@ -1,7 +1,8 @@
 import { GraphEdge, GraphNode, MindMapDoc, NoteItem, NoteLink } from './LexiModels';
 import { MarkdownEngine } from './MarkdownEngine';
+import collections from '@arkts.collections';
 import { taskpool } from '@kit.ArkTS';
-import { LexiGraphForce, LexiGraphForcePayload } from './LexiGraphForce';
+import { LexiGraphForce } from './LexiGraphForce';
 import { lexiGraphLayoutTask } from './LexiGraphLayoutTask';
 
 export class GraphData {
@@ -169,21 +170,20 @@ export class GraphLayout {
 
   private static async layoutAsync(data: GraphData): Promise<void> {
     if (data.nodes.length <= 1) { LexiGraphForce.golden(data.nodes); return; }
-    const payload = new LexiGraphForcePayload();
-    // Only identifiers and endpoints cross the worker boundary; content and UI objects stay local.
-    payload.nodeIds = data.nodes.map((node: GraphNode): string => node.id);
-    payload.edges = data.edges;
     try {
-      const result = await taskpool.execute(lexiGraphLayoutTask, JSON.stringify(payload)) as string;
-      const positions = JSON.parse(result) as number[][];
-      if (positions.length !== data.nodes.length) { throw new Error('Incomplete graph layout'); }
+      // Build Sendable collections directly so large knowledge graphs avoid JSON copies.
+      const payload = new collections.Map<string, collections.Array<string>>();
+      payload.set('nodeIds', collections.Array.from(data.nodes.map((node: GraphNode): string => node.id)));
+      payload.set('edgeSources', collections.Array.from(data.edges.map((edge: GraphEdge): string => edge.sourceId)));
+      payload.set('edgeTargets', collections.Array.from(data.edges.map((edge: GraphEdge): string => edge.targetId)));
+      // Only identifiers and endpoints cross the worker boundary; content and UI objects stay local.
+      const result = await taskpool.execute(lexiGraphLayoutTask, payload) as collections.Array<number>;
+      if (!result || result.length !== data.nodes.length * 2) { throw new Error('Incomplete graph layout'); }
       for (let index = 0; index < data.nodes.length; index++) {
-        if (!positions[index] || positions[index].length !== 2 ||
-          !Number.isFinite(positions[index][0]) || !Number.isFinite(positions[index][1])) {
-          throw new Error('Invalid graph position');
-        }
-        data.nodes[index].x = Math.max(0, Math.min(1, positions[index][0]));
-        data.nodes[index].y = Math.max(0, Math.min(1, positions[index][1]));
+        const x = result[index * 2]; const y = result[index * 2 + 1];
+        if (!Number.isFinite(x) || !Number.isFinite(y)) { throw new Error('Invalid graph position'); }
+        data.nodes[index].x = Math.max(0, Math.min(1, x));
+        data.nodes[index].y = Math.max(0, Math.min(1, y));
       }
     } catch (_) {
       // A failed worker must never run the quadratic force solver on the UI thread.

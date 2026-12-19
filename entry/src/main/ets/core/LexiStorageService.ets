@@ -1851,12 +1851,12 @@ export class LexiStorageService {
     });
   }
 
-  static async getNotes(vaultId: string = ''): Promise<NoteItem[]> {
+  static async getNotes(vaultId: string = '', strict: boolean = false): Promise<NoteItem[]> {
     try {
       const all = LexiStorageService.notesIndexReady ? await LexiStorageService.indexedNotes(vaultId) :
         JSON.parse(await LexiStorageService.getRawValue('notes', '[]')) as NoteItem[];
       if (!Array.isArray(all)) {
-        return [];
+        throw new Error('本地数据格式异常');
       }
       const accessMap = LexiStorageService.notesIndexReady ? new Map<string, number>() : await LexiStorageService.readNoteAccessMap();
       const filtered = vaultId.length > 0
@@ -1872,6 +1872,7 @@ export class LexiStorageService {
         return b.updatedAt - a.updatedAt;
       });
     } catch {
+      if (strict) { throw new Error('无法完整读取本地数据，已停止同步'); }
       return [];
     }
   }
@@ -2341,18 +2342,19 @@ export class LexiStorageService {
     }
   }
 
-  static async getMindMaps(vaultId: string = ''): Promise<MindMapDoc[]> {
+  static async getMindMaps(vaultId: string = '', strict: boolean = false): Promise<MindMapDoc[]> {
     const raw = await LexiStorageService.getRawValue('mindmaps', '[]');
     try {
       const all = JSON.parse(raw) as MindMapDoc[];
       if (!Array.isArray(all)) {
-        return [];
+        throw new Error('本地数据格式异常');
       }
       const filtered = vaultId.length > 0
         ? all.filter((m: MindMapDoc): boolean => m.vaultId === vaultId)
         : all;
       return filtered.sort((a: MindMapDoc, b: MindMapDoc): number => b.updatedAt - a.updatedAt);
     } catch {
+      if (strict) { throw new Error('无法完整读取本地数据，已停止同步'); }
       return [];
     }
   }
@@ -2427,18 +2429,19 @@ export class LexiStorageService {
     if (target) { await LexiStorageService.persistFolderCatalog(target.vaultId, target.projectId || ''); }
   }
 
-  static async getCanvases(vaultId: string = ''): Promise<CanvasBoard[]> {
+  static async getCanvases(vaultId: string = '', strict: boolean = false): Promise<CanvasBoard[]> {
     const raw = await LexiStorageService.getRawValue('canvases', '[]');
     try {
       const all = JSON.parse(raw) as CanvasBoard[];
       if (!Array.isArray(all)) {
-        return [];
+        throw new Error('本地数据格式异常');
       }
       const filtered = vaultId.length > 0
         ? all.filter((c: CanvasBoard): boolean => c.vaultId === vaultId)
         : all;
       return filtered.sort((a: CanvasBoard, b: CanvasBoard): number => b.updatedAt - a.updatedAt);
     } catch {
+      if (strict) { throw new Error('无法完整读取本地数据，已停止同步'); }
       return [];
     }
   }
@@ -3078,6 +3081,59 @@ export class LexiStorageService {
     const relPath = isRootNote ? `attachments/${targetName}` : `../attachments/${targetName}`;
     const isImg = /\.(png|jpe?g|gif|webp|svg|bmp|heic)$/i.test(targetName);
     return isImg ? `![${targetName}](${relPath})` : `[${targetName}](${relPath})`;
+  }
+
+  static async importAttachmentUriForVault(
+    context: common.Context,
+    vaultId: string,
+    projectId: string,
+    notePath: string,
+    uri: string,
+    preferredName: string = ''
+  ): Promise<string> {
+    if (!uri || !/^(?:file|content):\/\//i.test(uri.trim())) {
+      throw new Error('附件地址无效');
+    }
+    const rawSegment = decodeURIComponent(uri.substring(uri.lastIndexOf('/') + 1).split('?')[0]);
+    const cleanName = LexiFolderPolicy.fileName((preferredName || rawSegment || 'attachment').trim());
+    if (!/\.(png|jpe?g|gif|webp|svg|bmp|heic|pdf)$/i.test(cleanName)) {
+      throw new Error('暂不支持的跨应用附件格式');
+    }
+    const vaultBase = LexiStorageService.ensureVaultDirs(context, vaultId);
+    const binding = await LexiStorageService.folderBinding(vaultId, projectId || '');
+    let attachDir = `${vaultBase}/attachments`;
+    if (binding.folderUri) {
+      const root = await LexiFolderStore.activate(binding);
+      attachDir = `${root}/attachments`;
+    }
+    if (!fs.accessSync(attachDir)) { fs.mkdirSync(attachDir, true); }
+    const dot = cleanName.lastIndexOf('.');
+    const base = dot > 0 ? cleanName.substring(0, dot) : cleanName;
+    const ext = dot > 0 ? cleanName.substring(dot) : '';
+    let targetName = cleanName;
+    let suffix = 1;
+    while (fs.accessSync(`${attachDir}/${targetName}`)) {
+      targetName = `${base}-${suffix++}${ext}`;
+    }
+    const destPath = `${attachDir}/${targetName}`;
+    const maxBytes = 16 * 1024 * 1024;
+    const srcFile = await fs.open(uri, fs.OpenMode.READ_ONLY);
+    try {
+      const stat = await fs.stat(srcFile.fd);
+      if (stat.size <= 0 || stat.size > maxBytes) {
+        throw new Error('跨应用附件超过 16 MB 限制');
+      }
+      const buf = new ArrayBuffer(stat.size);
+      await fs.read(srcFile.fd, buf);
+      const dstFile = fs.openSync(destPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try { fs.writeSync(dstFile.fd, buf); }
+      finally { fs.closeSync(dstFile); }
+    } finally {
+      await fs.close(srcFile);
+    }
+    const isRootNote = binding.folderUri && notePath &&
+      notePath.substring(0, notePath.lastIndexOf('/')) === LexiFolderStore.path(binding.folderUri);
+    return isRootNote ? `attachments/${targetName}` : `../attachments/${targetName}`;
   }
 
   static async restoreFromBackupPackage(context: common.Context, pkg: LexiBackupPackage, destinationUri: string = ''): Promise<void> {

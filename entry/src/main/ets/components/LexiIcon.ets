@@ -78,7 +78,7 @@ export struct LexiIcon {
 
   build() {
     Image(lexiIconResource(this.name, this.muted))
-      .supportSvg2(true).colorFilter(this.muted ? this.palette.text_secondary : this.palette.brand)
+      .supportSvg2(true).syncLoad(true).colorFilter(this.muted ? this.palette.text_secondary : this.palette.brand)
       .width(this.iconSize)
       .height(this.iconSize)
       .draggable(false)

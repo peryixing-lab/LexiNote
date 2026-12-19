@@ -155,6 +155,52 @@ test('duplicate desired-state requests cannot accidentally toggle a task back', 
   const checked = request(Data.build([completed], 'vault-one', now).tasks[0], true);
   assert.equal(Data.applyTask(completed, checked).content, completed.content);
 });
+test('the daily random review also carries a safe local cover image for the desktop card', () => {
+  const withImage = note('image-note', '# 回顾\n![封面](../attachments/cover.png)\n正文');
+  withImage.path = '/sandbox/files/vaults/vault-one/notes/image-note.md';
+  const snapshot = Data.build([withImage], 'vault-one', now);
+  assert.equal(snapshot.imagePath, '../attachments/cover.png');
+  assert.equal(snapshot.imageBase, withImage.path);
+  assert.equal(snapshot.imageAlt, '封面');
+  const binding = Data.binding(snapshot, now);
+  assert.equal(binding.reviewImageAlt, '封面');
+  assert.equal(binding.reviewImageKey, '');
+});
+test('remote, absolute, svg, code-block and frontmatter images never become a card cover', () => {
+  for (const content of [
+    '![remote](https://example.com/a.png)',
+    '![abs](/sandbox/files/backups/secret.png)',
+    '![vector](../attachments/diagram.svg)',
+    '```md\n![hidden](local.png)\n```',
+    '---\ncover: local.png\n---\n> 引用'
+  ]) {
+    const item = note('no-cover', content);
+    item.path = '/sandbox/files/vaults/vault-one/notes/no-cover.md';
+    assert.equal(Data.build([item], 'vault-one', now).imagePath, '');
+  }
+});
+test('daily-only notes without an older review note do not populate the review card cover', () => {
+  const todayWithImage = daily('- [ ] 待办\n![今日图](../attachments/today.png)');
+  todayWithImage.path = '/sandbox/files/vaults/vault-one/notes/today.md';
+  const snapshot = Data.build([todayWithImage], 'vault-one', now);
+  assert.equal(snapshot.reviewNoteId, '');
+  assert.equal(snapshot.imagePath, '');
+  assert.equal(Data.binding(snapshot, now).reviewImageAlt, '');
+});
+test('wikilink image embeds and query parameters strip metadata cleanly', () => {
+  const item = note('embed-note', '# 回顾\n![[attachments/cover.jpg?w=200|旅行封面]]');
+  item.path = '/sandbox/files/vaults/vault-one/notes/embed-note.md';
+  const snapshot = Data.build([item], 'vault-one', now);
+  assert.equal(snapshot.imagePath, 'attachments/cover.jpg');
+  assert.equal(snapshot.imageAlt, '旅行封面');
+});
+test('older snapshots without cover fields remain decodable', () => {
+  const snapshot = Data.build([daily('- [ ] 旧快照')], 'vault-one', now);
+  const raw = JSON.parse(JSON.stringify(snapshot));
+  delete raw.imagePath; delete raw.imageBase; delete raw.imageAlt;
+  const decoded = Data.decode(JSON.stringify(raw));
+  assert.equal(decoded.imagePath, ''); assert.equal(decoded.imageAlt, '');
+});
 test('form profiles point to real independent card pages with the required dimensions', () => {
   const config = JSON.parse(fs.readFileSync(path.join(root, 'entry/src/main/resources/base/profile/form_config.json'), 'utf8'));
   assert.deepEqual(config.forms.map(form => form.defaultDimension), ['2*2', '2*4']);

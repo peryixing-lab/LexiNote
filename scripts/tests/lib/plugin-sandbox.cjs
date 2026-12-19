@@ -17,8 +17,9 @@ function createSandbox() {
     noteRows: new Map(), contentRows: new Map(), linkRows: [], sqlCalls: [], insertCalls: [],
     nativeLocks: new Map(), files: new Map(), values: new Map(), handles: new Map(),
     directories: new Set(), symlinks: new Map(), persistentGrants: new Set(), prefs: new Map(), secretPrefs: new Map(),
+    assetStore: new Map(), assetAvailable: true,
     appStorage: new Map(), pickerCalls: [], pickerSelection: async () => [], fixedUuids: [],
-    httpRequests: [], httpResponses: [],
+    httpRequests: [], httpResponses: [], httpStreamResponses: [], httpDestroyedCount: 0,
     failInsert: undefined, db: undefined
   };
 
@@ -222,6 +223,29 @@ function createSandbox() {
       preferences: {
         removePreferencesFromCacheSync() {},
         getPreferences: async (_ctx, name) => name === 'lexinote_plugin_secrets' ? sandbox.secretSettings : sandbox.settings
+      },
+      intelligence: {
+        ModelVersion: { BASIC_MODEL: 0 },
+        async getTextEmbeddingModel(_cfg) {
+          return {
+            async loadModel() {},
+            async releaseModel() {},
+            async getEmbedding(texts) {
+              state.embeddingCallCount = (state.embeddingCallCount || 0) + 1;
+              state.embeddedTextsCount = (state.embeddedTextsCount || 0) + texts.length;
+              return texts.map((t) => {
+                const vec = new Array(16).fill(0);
+                const s = String(t || '').toLowerCase();
+                for (let i = 0; i < s.length - 1; i++) {
+                  const code = (s.charCodeAt(i) * 31 + s.charCodeAt(i + 1)) % 16;
+                  vec[code] += 1;
+                }
+                vec[0] += 0.01;
+                return vec;
+              });
+            }
+          };
+        }
       }
     },
     '@kit.ArkTS': {
@@ -292,11 +316,61 @@ function createSandbox() {
     },
     '@kit.CryptoArchitectureKit': {
       cryptoFramework: {
+        CryptoMode: { ENCRYPT_MODE: 0, DECRYPT_MODE: 1 },
         createMd(alg) {
           const hash = crypto.createHash(String(alg || 'SHA256').toLowerCase());
           return {
             updateSync(blob) { hash.update(Buffer.from(blob.data)); },
             digestSync() { return { data: new Uint8Array(hash.digest()) }; }
+          };
+        },
+        createRandom() {
+          return {
+            generateRandomSync(len) { return { data: new Uint8Array(crypto.randomBytes(len)) }; }
+          };
+        },
+        createKdf(alg) {
+          const digest = String(alg || 'PBKDF2|SHA256').split('|')[1]?.toLowerCase() || 'sha256';
+          return {
+            generateSecretSync(spec) {
+              const pwd = typeof spec.password === 'string' ? Buffer.from(spec.password, 'utf8') : Buffer.from(spec.password);
+              const derived = crypto.pbkdf2Sync(pwd, Buffer.from(spec.salt), spec.iterations, spec.keySize, digest);
+              return { data: new Uint8Array(derived) };
+            }
+          };
+        },
+        createSymKeyGenerator(_alg) {
+          return {
+            convertKeySync(blob) { return { _raw: Buffer.from(blob.data) }; }
+          };
+        },
+        createCipher(_transformation) {
+          let mode = 0;
+          let keyBuf = null;
+          let gcmParams = null;
+          return {
+            initSync(opMode, symKey, params) {
+              mode = opMode;
+              keyBuf = symKey._raw;
+              gcmParams = params;
+            },
+            doFinalSync(blob) {
+              const iv = Buffer.from(gcmParams.iv.data);
+              const aad = gcmParams.aad && gcmParams.aad.data ? Buffer.from(gcmParams.aad.data) : Buffer.alloc(0);
+              const input = blob && blob.data ? Buffer.from(blob.data) : Buffer.alloc(0);
+              if (mode === 0) {
+                const cipher = crypto.createCipheriv('aes-256-gcm', keyBuf, iv);
+                if (aad.length > 0) { cipher.setAAD(aad); }
+                const enc = Buffer.concat([cipher.update(input), cipher.final()]);
+                const tag = cipher.getAuthTag();
+                return { data: new Uint8Array(Buffer.concat([enc, tag])) };
+              }
+              const decipher = crypto.createDecipheriv('aes-256-gcm', keyBuf, iv);
+              if (aad.length > 0) { decipher.setAAD(aad); }
+              decipher.setAuthTag(Buffer.from(gcmParams.authTag.data));
+              const dec = Buffer.concat([decipher.update(input), decipher.final()]);
+              return { data: new Uint8Array(dec) };
+            }
           };
         }
       }
@@ -307,21 +381,106 @@ function createSandbox() {
     '@kit.LocalizationKit': { i18n: { System: { getAppPreferredLanguage: () => 'zh-Hans', getSystemLanguage: () => 'zh-Hans' } } },
     '@kit.InputKit': { KeyCode: {}, inputConsumer: {} },
     '@kit.ArkWeb': { webview: { WebviewController: class {} } },
+    '@kit.PDFKit': { pdfService: { PdfDocument: class {}, TextStyle: class {}, FontInfo: class {} } },
+    '@kit.AssetStoreKit': {
+      asset: {
+        Tag: {
+          SECRET: 0x30000001,
+          ALIAS: 0x30000002,
+          ACCESSIBILITY: 0x20000003,
+          SYNC_TYPE: 0x20000010,
+          RETURN_TYPE: 0x20000040,
+          CONFLICT_RESOLUTION: 0x20000044
+        },
+        Accessibility: { DEVICE_POWERED_ON: 0, DEVICE_FIRST_UNLOCKED: 1, DEVICE_UNLOCKED: 2 },
+        SyncType: { NEVER: 0, THIS_DEVICE: 1, TRUSTED_DEVICE: 2 },
+        ConflictResolution: { OVERWRITE: 0, THROW_ERROR: 1 },
+        ReturnType: { ALL: 0, ATTRIBUTES: 1 },
+        addSync(attr) {
+          if (!state.assetAvailable) { throw Object.assign(new Error('asset unavailable'), { code: 24000001 }); }
+          const alias = Buffer.from(attr.get(0x30000002)).toString('utf8');
+          const secret = new Uint8Array(attr.get(0x30000001));
+          state.assetStore.set(alias, secret);
+        },
+        querySync(query) {
+          if (!state.assetAvailable) { throw Object.assign(new Error('asset unavailable'), { code: 24000001 }); }
+          const alias = Buffer.from(query.get(0x30000002)).toString('utf8');
+          if (!state.assetStore.has(alias)) { throw Object.assign(new Error('not found'), { code: 24000002 }); }
+          const row = new Map();
+          row.set(0x30000002, new Uint8Array(Buffer.from(alias, 'utf8')));
+          row.set(0x30000001, new Uint8Array(state.assetStore.get(alias)));
+          return [row];
+        },
+        removeSync(query) {
+          if (!state.assetAvailable) { throw Object.assign(new Error('asset unavailable'), { code: 24000001 }); }
+          const alias = Buffer.from(query.get(0x30000002)).toString('utf8');
+          if (!state.assetStore.has(alias)) { throw Object.assign(new Error('not found'), { code: 24000002 }); }
+          state.assetStore.delete(alias);
+        }
+      }
+    },
     '@kit.NetworkKit': {
       http: {
-        RequestMethod: { POST: 'POST', GET: 'GET' },
+        RequestMethod: { OPTIONS: 'OPTIONS', GET: 'GET', HEAD: 'HEAD', POST: 'POST', PUT: 'PUT', DELETE: 'DELETE' },
         HttpDataType: { STRING: 0, ARRAY_BUFFER: 1 },
-        createHttp: () => ({
-          async request(url, options) {
-            state.httpRequests.push({ url, options });
-            const next = state.httpResponses.shift();
-            if (!next) { throw new Error('no scripted HTTP response'); }
-            if (next.throws) { throw new Error(next.throws); }
-            return { responseCode: next.status || 200, result: next.body === undefined ? '' : next.body };
-          },
-          async requestInStream() { return 200; },
-          on() {}, off() {}, destroy() {}
-        })
+        createHttp: () => {
+          const listeners = new Map();
+          let destroyed = false;
+          let abortReject = null;
+          return {
+            async request(url, options) {
+              state.httpRequests.push({ url, options });
+              if (typeof state.httpHandler === 'function') {
+                const handled = await state.httpHandler(url, options);
+                if (handled) {
+                  return { responseCode: handled.status || 200, result: handled.body === undefined ? '' : handled.body };
+                }
+              }
+              const next = state.httpResponses.shift();
+              if (!next) { throw new Error('no scripted HTTP response'); }
+              if (next.throws) { throw new Error(next.throws); }
+              return { responseCode: next.status || 200, result: next.body === undefined ? '' : next.body };
+            },
+            async requestInStream(url, options) {
+              state.httpRequests.push({ url, options, stream: true });
+              const next = state.httpStreamResponses.shift();
+              if (!next) { throw new Error('no scripted HTTP stream response'); }
+              if (next.throws) { throw new Error(next.throws); }
+              const emitChunk = (raw) => {
+                const cb = listeners.get('dataReceive');
+                if (!cb || destroyed) { return; }
+                const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'utf8');
+                const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+                cb(ab);
+              };
+              if (next.hangUntilDestroy) {
+                return await new Promise((resolve, reject) => {
+                  abortReject = () => reject(new Error('request destroyed'));
+                  if (Array.isArray(next.chunks)) {
+                    for (const ch of next.chunks) { emitChunk(ch); }
+                  }
+                  if (destroyed) { reject(new Error('request destroyed')); }
+                });
+              }
+              const chunks = Array.isArray(next.chunks) ? next.chunks : (next.body ? [next.body] : []);
+              for (const ch of chunks) {
+                if (destroyed) { throw new Error('request destroyed'); }
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                emitChunk(ch);
+              }
+              return next.status || 200;
+            },
+            on(type, cb) { listeners.set(type, cb); },
+            off(type) { listeners.delete(type); },
+            destroy() {
+              if (!destroyed) {
+                destroyed = true;
+                state.httpDestroyedCount += 1;
+                if (abortReject) { abortReject(); abortReject = null; }
+              }
+            }
+          };
+        }
       }
     }
   };
@@ -375,15 +534,21 @@ function createSandbox() {
     override(id, value) { overrides.set(id.replace(/\.ets$/, ''), value); },
     /** Queues one HTTP result for PluginAiService: `{ status, body }` or `{ throws }`. */
     expectHttp(value) { state.httpResponses.push(value); },
+    /** Installs a stateful HTTP handler `(url, options) => { status, body }` for WebDAV tests. */
+    onHttp(handler) { state.httpHandler = handler; },
+    /** Queues one streaming HTTP result: `{ status, chunks, hangUntilDestroy?, throws? }`. */
+    expectHttpStream(value) { state.httpStreamResponses.push(value); },
     contexts: { filesDir: '/sandbox/files', getApplicationContext() { return this; } },
     reset() {
       state.noteRows = new Map(); state.contentRows = new Map(); state.linkRows = [];
       state.sqlCalls = []; state.insertCalls = []; state.nativeLocks = new Map();
       state.files = new Map(); state.values = new Map(); state.handles = new Map();
       state.directories = new Set(); state.symlinks = new Map(); state.persistentGrants = new Set();
-      state.prefs = new Map(); state.secretPrefs = new Map(); state.appStorage = new Map();
+      state.prefs = new Map(); state.secretPrefs = new Map(); state.assetStore = new Map(); state.assetAvailable = true;
+      state.appStorage = new Map();
       state.pickerCalls = []; state.pickerSelection = async () => []; state.fixedUuids = [];
-      state.httpRequests = []; state.httpResponses = [];
+      state.httpRequests = []; state.httpResponses = []; state.httpStreamResponses = []; state.httpDestroyedCount = 0;
+      state.httpHandler = null;
       state.failInsert = undefined; state.snapshot = undefined; db.version = 0;
       cache.clear();
       global.AppStorage = {

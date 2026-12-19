@@ -2,9 +2,9 @@
   "app": {
     "bundleName": "com.lovexjy.lexinote",
     "vendor": "example",
-    "versionCode": 2006120822,
-    "versionName": "2.0.2",
-    "buildVersion": "16",
+    "versionCode": 2006121000,
+    "versionName": "2.1.0",
+    "buildVersion": "21",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

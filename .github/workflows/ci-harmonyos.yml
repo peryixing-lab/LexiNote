@@ -1,0 +1,63 @@
+name: CI (HarmonyOS · Plugin Runtime & Regressions)
+
+on:
+  push:
+    branches: [HarmonyOS]
+  pull_request:
+    branches: [HarmonyOS]
+
+jobs:
+  node-regressions:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout HarmonyOS
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify plugin runtime bundle is up to date
+        run: node scripts/build-plugin-runtime.cjs --check
+
+      - name: Install TypeScript transpiler for ArkTS regressions
+        run: npm install --no-save --prefix /tmp/lexi-ts typescript@5.7.3
+
+      - name: Run HarmonyOS core, plugin, math, PDF and API 26 regression suites
+        env:
+          LEXI_TYPESCRIPT: /tmp/lexi-ts/node_modules/typescript
+        run: |
+          set -euo pipefail
+          for script in \
+            scripts/tests/reading-toggle-regression.cjs \
+            scripts/tests/card-draft-regression.cjs \
+            scripts/tests/editor-continuation-assistant-regression.cjs \
+            scripts/tests/plugin-permission-ui-regression.cjs \
+            scripts/tests/semantic-assistant-regression.cjs \
+            scripts/tests/core-regression.cjs \
+            scripts/tests/markdown-110-regression.cjs \
+            scripts/tests/math-parser-regression.cjs \
+            scripts/tests/math-renderer-regression.cjs \
+            scripts/tests/note-speech-regression.cjs \
+            scripts/tests/form-images-regression.cjs \
+            scripts/tests/api-26-adaptation-regression.cjs \
+            scripts/tests/pdf-export-regression.cjs \
+            scripts/tests/webdav-sync-regression.cjs \
+            scripts/tests/search-index-regression.cjs \
+            scripts/tests/semantic-index-regression.cjs \
+            scripts/tests/mermaid-markdown-regression.cjs \
+            scripts/tests/m3-visual-database-regression.cjs \
+            scripts/tests/plugin-contracts-regression.cjs \
+            scripts/tests/plugin-ai-credentials-regression.cjs \
+            scripts/tests/plugin-ai-regression.cjs \
+            scripts/tests/plugin-dispatch-regression.cjs \
+            scripts/tests/plugin-runtime-regression.cjs \
+            scripts/tests/plugin-security-regression.cjs \
+            scripts/tests/plugin-zip-install-regression.cjs \
+            scripts/tests/wysiwyg-editor-regression.cjs; do
+            if [ -f "$script" ]; then
+              echo "▸ Running $script"
+              node "$script"
+            fi
+          done

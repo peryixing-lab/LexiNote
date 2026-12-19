@@ -969,7 +969,7 @@ export struct LexiImageBlockEditor {
 
       if (this.resolvedPreviewUri().length > 0) {
         Image(this.resolvedPreviewUri()).width('100%').constraintSize({ maxHeight: 280 })
-          .objectFit(ImageFit.Contain).borderRadius(8)
+          .objectFit(ImageFit.Contain).autoResize(true).borderRadius(8)
       }
 
       TextInput({ text: this.imageAlt, placeholder: '图片说明（Alt）' }).enabled(this.isEditable).height(34).fontSize(13)

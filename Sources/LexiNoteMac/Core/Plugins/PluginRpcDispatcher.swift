@@ -99,6 +99,22 @@ final class PluginRpcDispatcher {
             let fileId = params["fileId"] as? String ?? ""
             return try LexiVaultBridge.deleteText(vaultId: params["vaultId"] as? String, fileId: fileId, model: model)
 
+        case "vault.semanticSearch":
+            let scopeVaultId = try resolveActiveVault(params["vaultId"] as? String, model: model)
+            let query = (params["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawLimit = (params["limit"] as? Int) ?? Int((params["limit"] as? Double) ?? 8)
+            let limit = max(1, min(20, rawLimit))
+            guard !query.isEmpty else { return [[String: Any]]() }
+            let scoped = model.notes.filter { !$0.isTrashed && $0.vaultID == scopeVaultId }
+            let hits = LexiSemanticIndex.shared.searchVault(
+                notes: scoped,
+                query: query,
+                limit: limit,
+                storageRoot: model.library.storageRoot,
+                vaultID: scopeVaultId
+            )
+            return hits.map { $0.toRpcDictionary() }
+
         // MARK: Metadata
         case "metadata.get":
             let fileId = params["fileId"] as? String ?? ""
@@ -306,6 +322,18 @@ final class PluginRpcDispatcher {
 
         case "ai.chat":
             return try await aiService.chat(pluginId: pluginId, params: params)
+
+        case "ai.chatStream":
+            return try await aiService.chatStream(pluginId: pluginId, params: params) { [weak manager] chunkJson in
+                Task { @MainActor in
+                    manager?.emitDirectEvent(to: pluginId, event: "ai.stream", payloadJson: chunkJson)
+                }
+            }
+
+        case "ai.cancel":
+            let streamId = (params["streamId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let cancelled = aiService.cancelStream(pluginId: pluginId, streamId: streamId)
+            return ["cancelled": cancelled, "streamId": streamId]
 
         case "ai.models":
             return try await aiService.listModels(pluginId: pluginId)

@@ -385,6 +385,239 @@ struct LexiLogoMark: View {
     }
 }
 
+// MARK: - Instant Hover Tooltips
+
+enum LexiTooltipEdge {
+    case trailing
+    case bottom
+    case top
+    case leading
+}
+
+@MainActor
+private final class LexiTooltipAnchorBox {
+    weak var view: NSView?
+}
+
+private struct LexiTooltipAnchorView: NSViewRepresentable {
+    let box: LexiTooltipAnchorBox
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: .zero)
+        v.wantsLayer = false
+        box.view = v
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        box.view = nsView
+    }
+}
+
+private struct LexiTooltipPillView: View {
+    let text: String
+    let palette: ThemePalette
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(palette.textPrimary)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(palette.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(palette.workspaceLine.opacity(0.95), lineWidth: 0.75)
+            )
+            .shadow(color: palette.shadow.opacity(1.25), radius: 8, y: 3)
+            .padding(10)
+    }
+}
+
+@MainActor
+final class LexiTooltipController {
+    static let shared = LexiTooltipController()
+
+    private var panel: NSPanel?
+    private var showWorkItem: DispatchWorkItem?
+    private var activeOwnerID: UUID?
+    private var lastHiddenAt: Date = .distantPast
+    private var clickMonitor: Any?
+    private var observersInstalled = false
+
+    private init() {}
+
+    private func installDismissObserversIfNeeded() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .scrollWheel]) { [weak self] event in
+            Task { @MainActor in
+                self?.hide(ownerID: nil)
+            }
+            return event
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.hide(ownerID: nil)
+            }
+        }
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let panel { return panel }
+        let p = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 32),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.ignoresMouseEvents = true
+        p.level = .popUpMenu
+        p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+        p.animationBehavior = .none
+        p.hidesOnDeactivate = true
+        panel = p
+        return p
+    }
+
+    func scheduleShow(ownerID: UUID, text: String, anchorView: NSView?, edge: LexiTooltipEdge, palette: ThemePalette) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let anchorView, let window = anchorView.window else {
+            hide(ownerID: ownerID)
+            return
+        }
+        installDismissObserversIfNeeded()
+        showWorkItem?.cancel()
+        activeOwnerID = ownerID
+
+        // Instant transition when moving smoothly across adjacent rail/toolbar buttons;
+        // brief 120ms debounce on first hover.
+        let isWarm = (panel?.isVisible == true) || Date().timeIntervalSince(lastHiddenAt) < 0.25
+        let delay: TimeInterval = isWarm ? 0.02 : 0.12
+
+        let work = DispatchWorkItem { [weak self, weak anchorView, weak window] in
+            guard let self, self.activeOwnerID == ownerID,
+                  let anchorView, let window, window.isVisible else { return }
+            let rectInWindow = anchorView.convert(anchorView.bounds, to: nil)
+            let screenRect = window.convertToScreen(rectInWindow)
+            self.present(text: trimmed, anchorRect: screenRect, edge: edge, screen: window.screen, palette: palette)
+        }
+        showWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func present(text: String, anchorRect: NSRect, edge: LexiTooltipEdge, screen: NSScreen?, palette: ThemePalette) {
+        let p = ensurePanel()
+        let hosting = NSHostingView(rootView: LexiTooltipPillView(text: text, palette: palette))
+        hosting.layoutSubtreeIfNeeded()
+        let size = hosting.fittingSize
+        let pad: CGFloat = 10 // matches LexiTooltipPillView outer shadow padding
+        let gap: CGFloat = 6
+
+        var origin: NSPoint
+        switch edge {
+        case .trailing:
+            origin = NSPoint(
+                x: anchorRect.maxX + gap - pad,
+                y: anchorRect.midY - size.height / 2
+            )
+        case .leading:
+            origin = NSPoint(
+                x: anchorRect.minX - size.width - gap + pad,
+                y: anchorRect.midY - size.height / 2
+            )
+        case .bottom:
+            origin = NSPoint(
+                x: anchorRect.midX - size.width / 2,
+                y: anchorRect.minY - size.height - gap + pad
+            )
+        case .top:
+            origin = NSPoint(
+                x: anchorRect.midX - size.width / 2,
+                y: anchorRect.maxY + gap - pad
+            )
+        }
+
+        if let visible = (screen ?? NSScreen.main)?.visibleFrame {
+            let minX = visible.minX - pad + 4
+            let maxX = visible.maxX - size.width + pad - 4
+            let minY = visible.minY - pad + 4
+            let maxY = visible.maxY - size.height + pad - 4
+            origin.x = min(max(origin.x, minX), max(minX, maxX))
+            origin.y = min(max(origin.y, minY), max(minY, maxY))
+        }
+
+        p.contentView = hosting
+        p.setFrame(NSRect(origin: origin, size: size), display: true)
+        if !p.isVisible {
+            p.orderFront(nil)
+        }
+    }
+
+    func hide(ownerID: UUID?) {
+        if let ownerID, activeOwnerID != ownerID { return }
+        showWorkItem?.cancel()
+        showWorkItem = nil
+        if activeOwnerID != nil || panel?.isVisible == true {
+            lastHiddenAt = Date()
+        }
+        activeOwnerID = nil
+        panel?.orderOut(nil)
+    }
+}
+
+private struct LexiHoverTooltipModifier: ViewModifier {
+    let text: String?
+    let edge: LexiTooltipEdge
+
+    @Environment(\.lexiPalette) private var palette
+    @Environment(\.lexiSnapshot) private var isSnapshot
+    @State private var ownerID = UUID()
+    @State private var anchorBox = LexiTooltipAnchorBox()
+
+    func body(content: Content) -> some View {
+        let label = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        content
+            .background(LexiTooltipAnchorView(box: anchorBox).allowsHitTesting(false))
+            .onHover { hovering in
+                guard !isSnapshot, !label.isEmpty else { return }
+                if hovering {
+                    LexiTooltipController.shared.scheduleShow(
+                        ownerID: ownerID,
+                        text: label,
+                        anchorView: anchorBox.view,
+                        edge: edge,
+                        palette: palette
+                    )
+                } else {
+                    LexiTooltipController.shared.hide(ownerID: ownerID)
+                }
+            }
+            .onDisappear {
+                LexiTooltipController.shared.hide(ownerID: ownerID)
+            }
+            .accessibilityLabel(label)
+    }
+}
+
+extension View {
+    func lexiTooltip(_ text: String?, edge: LexiTooltipEdge = .bottom) -> some View {
+        modifier(LexiHoverTooltipModifier(text: text, edge: edge))
+    }
+}
+
 // MARK: - Buttons
 
 struct LexiIconButton: View {
@@ -395,12 +628,16 @@ struct LexiIconButton: View {
     var active: Bool = false
     var tint: Color? = nil
     var help: String? = nil
+    var tooltipEdge: LexiTooltipEdge = .bottom
     var action: () -> Void
 
     @State private var hovering = false
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            LexiTooltipController.shared.hide(ownerID: nil)
+            action()
+        } label: {
             Image(systemName: symbol)
                 .font(.system(size: size, weight: .medium))
                 .foregroundStyle(active ? palette.brandInk : (tint ?? palette.textSecondary))
@@ -414,7 +651,7 @@ struct LexiIconButton: View {
         }
         .buttonStyle(LexiPressButtonStyle())
         .onHover { hovering = $0 }
-        .help(help ?? "")
+        .lexiTooltip(help, edge: tooltipEdge)
     }
 }
 

@@ -279,6 +279,8 @@ enum SelfTest {
         failures.append(contentsOf: runBatch1RegressionTests(baseRoot: root))
         failures.append(contentsOf: runBatch2SecuritySelfTests(baseRoot: root))
         failures.append(contentsOf: runBatch3ParitySelfTests(baseRoot: root))
+        failures.append(contentsOf: runM2SelfTests(baseRoot: root))
+        failures.append(contentsOf: runM3SelfTests(baseRoot: root))
 
         defaults.removePersistentDomain(forName: suiteName)
 
@@ -1091,6 +1093,52 @@ enum SelfTest {
                   "选择采用最新磁盘版本应更新编辑器并将内存修改存入历史")
             check(win1.noteRevisions(for: sharedDoc.id).contains(where: { $0.reason == .conflictBackup && $0.content.contains("v4") }),
                   "冲突解决前应自动将落选版本备份到历史快照中")
+
+            // External file watcher & incremental reconciliation (`syncExternalChanges`)
+            let extLib = win1.library
+            let extVaultDir = win1.vaultFolder(sharedVault)
+            let extAddedURL = extVaultDir.appendingPathComponent("外部新建笔记.md")
+            let extAddedText = """
+            ---
+            id: "ext-watcher-note-1"
+            title: "外部新建笔记"
+            notebook: "外部"
+            ---
+
+            来自 iCloud / Syncthing 的外部内容 v1
+            """
+            try? extAddedText.write(to: extAddedURL, atomically: true, encoding: .utf8)
+            _ = extLib.syncExternalChanges(inVault: sharedVault.id)
+            check(extLib.notes.contains(where: { $0.id == "ext-watcher-note-1" && $0.content.contains("外部内容 v1") }),
+                  "外部新增 Markdown 文件应自动增量载入知识库")
+
+            // Clean external edit reloads automatically
+            let extEditedText = extAddedText.replacingOccurrences(of: "外部内容 v1", with: "外部内容 v2")
+            try? extEditedText.write(to: extAddedURL, atomically: true, encoding: .utf8)
+            _ = extLib.syncExternalChanges(inVault: sharedVault.id)
+            check(extLib.notes.first(where: { $0.id == "ext-watcher-note-1" })?.content.contains("外部内容 v2") == true,
+                  "未修改状态的笔记在磁盘发生外部更新时应自动热重载")
+
+            // Dirty note external edit enters pendingConflicts without clobbering user draft
+            win1.updateNoteContent("ext-watcher-note-1", content: "本地未保存草稿 v3")
+            let extConflictText = extAddedText.replacingOccurrences(of: "外部内容 v1", with: "外部并发写入 v4")
+            try? extConflictText.write(to: extAddedURL, atomically: true, encoding: .utf8)
+            _ = extLib.syncExternalChanges(inVault: sharedVault.id)
+            check(extLib.notes.first(where: { $0.id == "ext-watcher-note-1" })?.content == "本地未保存草稿 v3",
+                  "存在未保存草稿时，外部文件变更绝不能静默覆盖用户草稿")
+            check(extLib.pendingConflicts["ext-watcher-note-1"]?.sourceLabel == "外部文件变更",
+                  "存在未保存草稿时的外部文件变更应立即记录为待处理冲突")
+            _ = win1.resolveNoteConflict("ext-watcher-note-1", mode: .takeTheirsBackupMine)
+
+            // Clean external deletion removes the note from memory
+            let currentRelPath = extLib.notes.first(where: { $0.id == "ext-watcher-note-1" })?.path ?? ""
+            if !currentRelPath.isEmpty {
+                try? FileManager.default.removeItem(at: extVaultDir.appendingPathComponent(currentRelPath))
+            }
+            try? FileManager.default.removeItem(at: extAddedURL)
+            _ = extLib.syncExternalChanges(inVault: sharedVault.id)
+            check(!extLib.notes.contains(where: { $0.id == "ext-watcher-note-1" }),
+                  "未修改笔记在外部被删除后应从知识库移除")
         }
 
         try? FileManager.default.removeItem(at: safetyRoot)
@@ -1151,6 +1199,21 @@ enum SelfTest {
             let attrs = try FileManager.default.attributesOfItem(atPath: credURL.path)
             let perm = (attrs[.posixPermissions] as? NSNumber)?.uint16Value ?? 0
             check((perm & 0o777) == 0o600, "credentials.json 权限必须为仅属主可读写 0600")
+            let credRawText = (try? String(contentsOf: credURL, encoding: .utf8)) ?? ""
+            check(!credRawText.contains("sk-deepseek-harness-secret-9988") && credRawText.contains("aes-256-gcm"),
+                  "credentials.json 必须以 AES-256-GCM 密文落盘，禁止明文写入 API Key")
+
+            // Legacy v1 plaintext credentials.json migrates transparently to v2 AES-256-GCM on read.
+            let legacyCredURL = storage.credentialsFileURL(pluginId: "lexinote.legacy.migrate")
+            let legacyPlain = Data("{\"version\":1,\"records\":{\"p1\":\"sk-legacy-v1-secret-1234\"}}".utf8)
+            try legacyPlain.write(to: legacyCredURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: legacyCredURL.path)
+            let migratedSecret = try storage.resolveStoredSecret(pluginId: "lexinote.legacy.migrate", profileId: "p1")
+            check(migratedSecret == "sk-legacy-v1-secret-1234", "旧版 v1 明文凭据应可无损读取")
+            let upgradedText = (try? String(contentsOf: legacyCredURL, encoding: .utf8)) ?? ""
+            check(!upgradedText.contains("sk-legacy-v1-secret-1234") && upgradedText.contains("aes-256-gcm"),
+                  "读取旧版 v1 凭据后应自动升级为 v2 AES-256-GCM 密文")
+            storage.clearAiConfig(pluginId: "lexinote.legacy.migrate")
 
             // Loose permissions (0644) must be rejected cleanly matching dsh assertOwnerOnly
             try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: credURL.path)
@@ -1204,6 +1267,48 @@ enum SelfTest {
                   compatBody["max_tokens"] == nil &&
                   (compatMsgs.first?["role"] as? String) == "developer",
                   "compat.maxTokensField 与 supportsDeveloperRole 应正确映射 OpenAI 请求体")
+
+            // Anthropic thinking block & SSE stream accumulators (OpenAI + Anthropic)
+            let anthropicParsed = PluginAiService.parseAnthropicReply(
+                json: [
+                    "model": "claude-test",
+                    "stop_reason": "end_turn",
+                    "content": [
+                        ["type": "thinking", "thinking": "深度分析中"],
+                        ["type": "text", "text": "最终回答"]
+                    ],
+                    "usage": ["input_tokens": 20, "output_tokens": 9]
+                ],
+                fallbackModel: "claude-test"
+            )
+            check((anthropicParsed["reasoning"] as? String) == "深度分析中" &&
+                  (anthropicParsed["text"] as? String) == "最终回答",
+                  "macOS Anthropic 非流式解析必须保留 thinking 块")
+
+            let oaAcc = PluginAiStreamAccumulator(isAnthropic: false, model: "deepseek-chat", streamId: "s-oa")
+            var oaChunks: [String] = []
+            oaAcc.feedLine("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考\"}}]}") { oaChunks.append($0) }
+            oaAcc.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"流式\"}}]}") { oaChunks.append($0) }
+            oaAcc.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"回答\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}") { oaChunks.append($0) }
+            oaAcc.feedLine("data: [DONE]") { oaChunks.append($0) }
+            let oaResult = oaAcc.finish { oaChunks.append($0) }
+            check((oaResult["reasoning"] as? String) == "思考" &&
+                  (oaResult["text"] as? String) == "流式回答" &&
+                  oaChunks.count >= 4,
+                  "macOS OpenAI SSE 流式解析应累积正文、思考与增量事件")
+
+            let anAcc = PluginAiStreamAccumulator(isAnthropic: true, model: "claude-test", streamId: "s-an")
+            var anChunks: [String] = []
+            anAcc.feedLine("event: message_start") { anChunks.append($0) }
+            anAcc.feedLine("data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":12}}}") { anChunks.append($0) }
+            anAcc.feedLine("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"推理\"}}") { anChunks.append($0) }
+            anAcc.feedLine("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"结论\"}}") { anChunks.append($0) }
+            anAcc.feedLine("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}") { anChunks.append($0) }
+            anAcc.feedLine("data: {\"type\":\"message_stop\"}") { anChunks.append($0) }
+            let anResult = anAcc.finish { anChunks.append($0) }
+            check((anResult["reasoning"] as? String) == "推理" &&
+                  (anResult["text"] as? String) == "结论",
+                  "macOS Anthropic SSE 流式解析应累积 thinking 与 text 增量")
         }
 
         // 3. Boot payload sanitization & redaction validation
@@ -3175,6 +3280,443 @@ enum SelfTest {
         failures.append(contentsOf: rec.failures)
 
         if failures.isEmpty { print("BATCH3_PARITY_SELFTEST PASS") }
+        return failures
+    }
+
+    // MARK: - 2.1 M2 Self-Tests (Effort/Vision, Cross-Platform E2EE, WebDAV, Search/Semantic, Mermaid/Markdown)
+
+    private final class MockWebDavTransport: WebDavHttpTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var files: [String: String] = [:]
+        private let expectedAuth: String
+
+        init(username: String, password: String) {
+            self.expectedAuth = "Basic " + Data("\(username):\(password)".utf8).base64EncodedString()
+        }
+
+        func snapshotFiles() -> [String: String] {
+            lock.withLock { files }
+        }
+
+        func send(url: URL, method: String, headers: [String: String], body: String?) async throws -> WebDavHttpResponse {
+            guard headers["Authorization"] == expectedAuth else {
+                return WebDavHttpResponse(statusCode: 401, body: "Unauthorized")
+            }
+            let key = url.absoluteString
+            return lock.withLock {
+                switch method {
+                case "OPTIONS":
+                    return WebDavHttpResponse(statusCode: 200, body: "")
+                case "GET":
+                    if let val = files[key] { return WebDavHttpResponse(statusCode: 200, body: val) }
+                    return WebDavHttpResponse(statusCode: 404, body: "Not Found")
+                case "PUT":
+                    files[key] = body ?? ""
+                    return WebDavHttpResponse(statusCode: 201, body: "")
+                case "DELETE":
+                    files.removeValue(forKey: key)
+                    return WebDavHttpResponse(statusCode: 204, body: "")
+                default:
+                    return WebDavHttpResponse(statusCode: 405, body: "")
+                }
+            }
+        }
+    }
+
+    private static func runM2SelfTests(baseRoot: URL) -> [String] {
+        var failures: [String] = []
+        func check(_ condition: Bool, _ message: String) {
+            if !condition { failures.append("M2: \(message)") }
+        }
+
+        // 1. AI Reasoning Effort + Multimodal Vision wire serialization (OpenAI/Qwen + Anthropic)
+        let samplePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let qwenBody = PluginAiService.openAiChatBody(
+            model: "qwen-vl-max",
+            system: nil,
+            messages: [[
+                "role": "user",
+                "content": "分析截图",
+                "images": [["mimeType": "image/png", "data": samplePng]]
+            ]],
+            tools: nil,
+            maxTokens: 2048,
+            temperature: 0.4,
+            compat: nil,
+            stream: true,
+            reasoningEffort: "high",
+            baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        )
+        check((qwenBody["enable_thinking"] as? Bool) == true, "Qwen auto thinkingFormat 应开启 enable_thinking")
+        check((qwenBody["thinking_budget"] as? Int) == 16384, "Qwen high effort 应设置 16384 budget")
+        let qwenMsgs = (qwenBody["messages"] as? [[String: Any]]) ?? []
+        let qwenParts = (qwenMsgs.first?["content"] as? [[String: Any]]) ?? []
+        check(qwenParts.count == 2 && (qwenParts[1]["type"] as? String) == "image_url", "OpenAI 多模态消息应序列化为 image_url")
+
+        let anBody = PluginAiService.anthropicChatBody(
+            model: "claude-3-7-sonnet",
+            system: "sys",
+            messages: [[
+                "role": "user",
+                "content": "看图",
+                "images": [["mimeType": "image/jpeg", "data": "data:image/jpeg;base64,/9j/4AAQSkZJRg=="]]
+            ]],
+            tools: nil,
+            maxTokens: 2048,
+            temperature: 0.5,
+            stream: false,
+            reasoningEffort: "medium"
+        )
+        let anThinking = anBody["thinking"] as? [String: Any]
+        check((anThinking?["type"] as? String) == "enabled" && (anThinking?["budget_tokens"] as? Int) == 6144, "Anthropic medium effort 应配置 6144 budget")
+        check(((anBody["max_tokens"] as? Int) ?? 0) > 6144, "Anthropic max_tokens 应自动扩充大于 budget_tokens")
+        check(anBody["temperature"] == nil, "Anthropic 开启 extended thinking 时必须省略 temperature")
+        let anMsgs = (anBody["messages"] as? [[String: Any]]) ?? []
+        let anParts = (anMsgs.first?["content"] as? [[String: Any]]) ?? []
+        check((anParts.first?["type"] as? String) == "image", "Anthropic 多模态消息应序列化 image source 块")
+
+        // 2. Cross-Platform E2EE byte-for-byte parity with HarmonyOS LexiWebDavCrypto.ets!
+        let harmonyVector = "LXE1:FRYXGBkaGxwdHh8gC3sL4QVI37nTN2IgI7+iYux68lQa/j/fcZRNdU6TuzrV/eFMGdmc5rzqgDd5tZc="
+        let fixedSalt = Data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        let fixedIv = Data([21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])
+        do {
+            let key = try WebDavCrypto.deriveKey(passphrase: "lexinote-vector-pass", salt: fixedSalt, iterations: 10_000)
+            let decrypted = try WebDavCrypto.decryptText(harmonyVector, key: key, aad: "lexinote-sync-v1:note:vec")
+            check(decrypted == "知萤 WebDAV E2EE 跨端向量", "macOS 必须逐字节解开 HarmonyOS 生成的 E2EE 密文向量")
+            let reEncrypted = try WebDavCrypto.encryptText("知萤 WebDAV E2EE 跨端向量", key: key, aad: "lexinote-sync-v1:note:vec", fixedIv: fixedIv)
+            check(reEncrypted == harmonyVector, "macOS 加密输出的 E2EE 密文必须与 HarmonyOS 逐字节一致")
+            var aadFailed = false
+            do { _ = try WebDavCrypto.decryptText(harmonyVector, key: key, aad: "wrong-aad") } catch { aadFailed = true }
+            check(aadFailed, "篡改 AAD 必须导致 AES-GCM 认证失败")
+        } catch {
+            failures.append("M2 E2EE 跨端向量测试异常：\(error.localizedDescription)")
+        }
+
+        // 3. WebDAV E2EE 3-way sync & visual conflict integration (mock transport, zero plaintext leak)
+        let m2Root = baseRoot.appendingPathComponent("m2-selftest", isDirectory: true)
+        try? FileManager.default.createDirectory(at: m2Root, withIntermediateDirectories: true)
+        let mockTransport = MockWebDavTransport(username: "alice", password: "app-pass-123")
+        let storageA = PluginStorage(storageRoot: m2Root.appendingPathComponent("vaultA"), ephemeral: true, useKeychain: false)
+        let storageB = PluginStorage(storageRoot: m2Root.appendingPathComponent("vaultB"), ephemeral: true, useKeychain: false)
+        let libA = LibraryStore(storageRoot: m2Root.appendingPathComponent("vaultA"), inMemory: true, seedDemo: false)
+        let libB = LibraryStore(storageRoot: m2Root.appendingPathComponent("vaultB"), inMemory: true, seedDemo: false)
+        let syncA = WebDavSyncService(storage: storageA, transport: mockTransport, ephemeral: true)
+        let syncB = WebDavSyncService(storage: storageB, transport: mockTransport, ephemeral: true)
+
+        final class SyncBox { var done = false; var failures: [String] = [] }
+        let sBox = SyncBox()
+        Task { @MainActor in
+            defer { sBox.done = true }
+            do {
+                let plainUrl = "https://dav.example.com/Plain/"
+                try syncA.saveConfig(url: plainUrl, username: "alice", password: "app-pass-123", e2eeEnabled: false, passphrase: nil)
+                libA.notes.append(Note(id: "test", vaultID: libA.defaultVaultID, notebook: "笔记", title: "Demo", content: "test", tags: []))
+                let plain = await syncA.syncVault(library: libA, vaultID: libA.defaultVaultID)
+                let manifestURL = URL(string: plainUrl + "lexinote-sync-manifest.json")!
+                if !plain.ok || mockTransport.snapshotFiles()[manifestURL.absoluteString]?.contains("d10568f8011ecb46c32e844e441e950cb169538b242aac2e7cf6d85f05932d15") != true {
+                    sBox.failures.append("WebDAV 跨端笔记摘要不一致")
+                }
+                _ = try await mockTransport.send(url: manifestURL, method: "PUT",
+                    headers: ["Authorization": "Basic " + Data("alice:app-pass-123".utf8).base64EncodedString()], body: "{")
+                let broken = await syncA.syncVault(library: libA, vaultID: libA.defaultVaultID)
+                if broken.ok || libA.notes.first?.isTrashed != false { sBox.failures.append("清单损坏时应安全停止") }
+                libA.notes.removeAll()
+                let davUrl = "https://dav.example.com/LexiNote/"
+                try syncA.saveConfig(url: davUrl, username: "alice", password: "app-pass-123", e2eeEnabled: true, passphrase: "master-e2ee-pass", enabled: true)
+                try syncB.saveConfig(url: davUrl, username: "alice", password: "app-pass-123", e2eeEnabled: true, passphrase: "master-e2ee-pass", enabled: true)
+
+                let noteA = Note(id: "webdav-n1", vaultID: libA.defaultVaultID, notebook: "安全", title: "端到端秘密笔记", content: "绝对机密正文内容", tags: ["e2ee"])
+                libA.notes.append(noteA)
+
+                let repA1 = await syncA.syncVault(library: libA, vaultID: libA.defaultVaultID)
+                if !repA1.ok || !repA1.e2eeActive || repA1.uploaded != 1 {
+                    sBox.failures.append("M2 WebDAV Vault A 首次 E2EE 同步失败：\(repA1.message)")
+                }
+                for (k, v) in mockTransport.snapshotFiles() {
+                    if v.contains("端到端秘密笔记") || v.contains("绝对机密正文内容") {
+                        sBox.failures.append("M2 WebDAV 服务端文件 \(k) 存在明文泄露")
+                    }
+                }
+
+                // Wrong passphrase blocked cleanly
+                let badRep = await syncB.syncVault(library: libB, vaultID: libB.defaultVaultID, passphraseOverride: "wrong-pass")
+                if badRep.ok { sBox.failures.append("M2 错误 E2EE 口令应阻止同步") }
+
+                // Vault B pulls decrypted note
+                let repB1 = await syncB.syncVault(library: libB, vaultID: libB.defaultVaultID)
+                if !repB1.ok || repB1.downloaded != 1 || libB.notes.first(where: { $0.title == "端到端秘密笔记" })?.content != "绝对机密正文内容" {
+                    sBox.failures.append("M2 WebDAV Vault B 解密下载失败：\(repB1.message)")
+                }
+
+                let other = await syncA.testConnection(url: "https://other.example.org/", username: "alice")
+                if other.ok { sBox.failures.append("WebDAV 不得跨站复用应用密码") }
+                try syncA.saveConfig(url: davUrl, username: "alice", password: nil, e2eeEnabled: false, passphrase: nil)
+                let switched = await syncA.syncVault(library: libA, vaultID: libA.defaultVaultID)
+                if switched.ok || libA.notes.first?.isTrashed != false { sBox.failures.append("WebDAV 模式切换误删") }
+                try syncA.saveConfig(url: davUrl, username: "alice", password: nil, e2eeEnabled: true, passphrase: nil)
+                let node = MindNode(id: "root", text: "Root")
+                libA.maps.append(MindMap(id: "map-a", vaultID: libA.defaultVaultID, title: "Map", layout: .right,
+                    rootNodeID: node.id, nodes: [node], favorite: false, createdAt: Date(), updatedAt: Date()))
+                libA.canvases.append(CanvasBoard(id: "board-a", vaultID: libA.defaultVaultID, title: "Canvas",
+                    cards: [CanvasCard(id: "card", title: "A", content: "Test", x: 12, y: 20)],
+                    edges: [], createdAt: Date(), updatedAt: Date()))
+                let visualPush = await syncA.syncVault(library: libA, vaultID: libA.defaultVaultID)
+                let visualPull = await syncB.syncVault(library: libB, vaultID: libB.defaultVaultID)
+                let repeated = await syncB.syncVault(library: libB, vaultID: libB.defaultVaultID)
+                if visualPush.uploaded != 2 || visualPull.downloaded != 2 || !repeated.ok || repeated.uploaded != 0 ||
+                   libB.maps.first?.nodes.first?.text != "Root" || libB.canvases.first?.cards.first?.content != "Test" {
+                    sBox.failures.append("WebDAV 导图与白板同步失败 \(visualPull.message) \(repeated.message)")
+                }
+
+                // Concurrent edits trigger macOS visual conflict queue (`pendingConflicts`)
+                if let idxA = libA.notes.firstIndex(where: { $0.id == "webdav-n1" }) {
+                    libA.notes[idxA].content = "设备 A 并发改动"
+                    libA.notes[idxA].updatedAt = Date().addingTimeInterval(5)
+                }
+                _ = await syncA.syncVault(library: libA, vaultID: libA.defaultVaultID)
+
+                if let idxB = libB.notes.firstIndex(where: { $0.title == "端到端秘密笔记" }) {
+                    let bId = libB.notes[idxB].id
+                    libB.notes[idxB].content = "设备 B 本地改动"
+                    libB.notes[idxB].updatedAt = Date().addingTimeInterval(10)
+                    let repB2 = await syncB.syncVault(library: libB, vaultID: libB.defaultVaultID)
+                    if !repB2.ok || repB2.conflictNoteIDs.count != 1 {
+                        sBox.failures.append("M2 WebDAV 三方并发冲突未被检测")
+                    }
+                    if libB.pendingConflicts[bId]?.sourceLabel != "WebDAV 同步冲突" ||
+                       libB.notes[idxB].content != "设备 B 本地改动" {
+                        sBox.failures.append("M2 WebDAV 冲突必须保留本地编辑并进入 pendingConflicts 可视化冲突队列")
+                    }
+                    _ = libB.resolveConflict(noteID: bId, mode: .keepMineBackupTheirs,
+                                             fallbackNotebook: "安全", windowID: UUID())
+                    let resolved = await syncB.syncVault(library: libB, vaultID: libB.defaultVaultID)
+                    if !resolved.ok || resolved.uploaded != 1 || !resolved.conflictNoteIDs.isEmpty {
+                        sBox.failures.append("WebDAV 保留本地版本后不应重复冲突")
+                    }
+                }
+            } catch {
+                sBox.failures.append("M2 WebDAV 同步测试异常：\(error.localizedDescription)")
+            }
+        }
+        let sDeadline = Date().addingTimeInterval(12)
+        while !sBox.done && Date() < sDeadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        check(sBox.done, "WebDAV 异步自测应在 12 秒内完成")
+        failures.append(contentsOf: sBox.failures)
+
+        // 4. VaultSearchIndex (BM25 + CJK bigrams + Global Find/Replace) & LexiSemanticIndex
+        let searchLib = LibraryStore(storageRoot: m2Root.appendingPathComponent("search"), inMemory: true, seedDemo: false)
+        for i in 0..<50 {
+            let n = Note(
+                id: "m2-search-\(i)",
+                vaultID: searchLib.defaultVaultID,
+                notebook: "知识",
+                title: i == 35 ? "端到端零知识同步架构" : (i == 42 ? "BM25 Inverted Search Engine" : "常规笔记 \(i)"),
+                content: i == 35 ? "采用 PBKDF2 与 AES-256-GCM 保护多端隐私数据" : (i == 42 ? "Fast CJK bigram tokenization with BM25 ranking" : "记录日常任务 old_token_\(i)"),
+                tags: i == 35 ? ["e2ee", "sync"] : ["daily"],
+                updatedAt: Date().addingTimeInterval(Double(-i * 60))
+            )
+            searchLib.notes.append(n)
+        }
+        let idx = VaultSearchIndex()
+        check(idx.syncNotes(searchLib.notes) == 50, "VaultSearchIndex 首次应索引 50 篇笔记")
+        check(idx.syncNotes(searchLib.notes) == 0, "VaultSearchIndex 二次增量同步应为 0 篇")
+        let cjkHits = idx.search(query: "零知识同步")
+        check(cjkHits.first?.noteID == "m2-search-35", "CJK 二元分词应精确命中并置顶第 35 篇笔记")
+        let enHits = idx.search(query: "BM25 tokenization")
+        check(enHits.first?.noteID == "m2-search-42", "英文 BM25 应置顶第 42 篇笔记")
+        do {
+            let rep = try VaultSearchIndex.replaceInVault(
+                library: searchLib,
+                vaultID: searchLib.defaultVaultID,
+                pattern: "old_token_(\\d+)",
+                replacement: "new_item_$1",
+                useRegex: true,
+                noteIDs: ["m2-search-0", "m2-search-1"],
+                dryRun: false
+            )
+            check(rep.modifiedNotes == 2 && rep.totalReplacements == 2, "跨笔记正则替换应精确改写 2 篇笔记")
+            check(searchLib.notes.first(where: { $0.id == "m2-search-0" })?.content.contains("new_item_0") == true, "正则捕获组替换应生效")
+        } catch {
+            failures.append("M2 跨笔记查找替换失败：\(error.localizedDescription)")
+        }
+
+        let blockedNote = searchLib.notes[0]
+        searchLib.registerExternalConflict(noteID: blockedNote.id, sourceLabel: "test", theirsTitle: "external",
+                                           theirsContent: "external", theirsTags: [], theirsNotebook: "知识")
+        do {
+            _ = try VaultSearchIndex.replaceInVault(library: searchLib, vaultID: searchLib.defaultVaultID,
+                                                     pattern: "new_item_0", replacement: "unsafe")
+            failures.append("存在冲突时应阻止全局替换")
+        } catch {
+            check(searchLib.notes[0].content == blockedNote.content, "冲突笔记原文应保留")
+        }
+
+        let semHits = LexiSemanticIndex.shared.searchVault(
+            notes: searchLib.notes,
+            query: "多端隐私保护与 AES 加密同步",
+            limit: 5,
+            vaultID: "selftest-sem"
+        )
+        check(semHits.first?.fileID == "m2-search-35", "LexiSemanticIndex 应将语义最相关的第 35 篇笔记排第一")
+
+        // 5. Offline Mermaid SVG, Footnotes, Transclusion Cycle Guard, PDF HTML & Slash Catalog
+        let flowSvg = MermaidRenderer.renderSvg("flowchart LR\n  A[输入<tag>] -->|校验| B{通过?}\n  B --> C((完成))")
+        check(flowSvg.hasPrefix("<svg ") && flowSvg.hasSuffix("</svg>"), "Mermaid 流程图应生成有效 SVG")
+        check(flowSvg.contains("输入&lt;tag&gt;") && flowSvg.contains("<polygon") && flowSvg.contains("<circle"), "Mermaid SVG 应安全转义 XML 并渲染菱形与圆形节点")
+        check(MermaidRenderer.renderSvg("sequenceDiagram\n  A->>B: ping").contains("ping"), "Mermaid 时序图应渲染消息")
+        check(MermaidRenderer.renderSvg("pie title 分布\n  \"A\" : 70\n  \"B\" : 30").contains("70%"), "Mermaid 饼图应渲染百分比")
+        check(MermaidRenderer.renderSvg("mindmap\n  root((核心))\n    分支").contains("分支"), "Mermaid 导图应渲染分支")
+        check(MermaidRenderer.renderSvg("stateDiagram-v2\n  [*] --> Active").contains("Active"), "Mermaid 状态图应渲染状态")
+
+        let advancedMd = """
+        带脚注正文[^1]。
+
+        ![[端到端零知识同步架构]]
+
+        ```mermaid
+        flowchart TD
+          Start[开始] --> Done[完成]
+        ```
+
+        [^1]: 这是脚注定义。
+        """
+        let advBlocks = MarkdownParser.parse(advancedMd)
+        let hasEmbed = advBlocks.contains { if case .embed(let t, _, _) = $0.kind { return t == "端到端零知识同步架构" }; return false }
+        let hasFnDef = advBlocks.contains { if case .footnoteDef(let id, _) = $0.kind { return id == "1" }; return false }
+        let hasFnRef = MarkdownParser.parseInline("文本[^1]").contains { if case .footnoteRef(let id) = $0 { return id == "1" }; return false }
+        check(hasEmbed && hasFnDef && hasFnRef, "MarkdownParser 应正确解析 ![[embed]]、[^1] 行内脚注与 [^1]: 定义块")
+
+        let cycleText = MarkdownParser.resolveTransclusion(target: "端到端零知识同步架构", anchor: nil, in: searchLib.notes, visitedIDs: ["m2-search-35"], depth: 1)
+        check(cycleText.contains("循环嵌入"), "Transclusion 必须防御循环引用")
+
+        let advNote = Note(id: "adv-pdf", vaultID: "v", title: "高级语法", content: advancedMd)
+        let advPdfHtml = LexiPdfExportService.shared.buildExportHtml(note: advNote, vaultURL: nil, inlineAssetsForPdf: false)
+        check(advPdfHtml.contains("class=\"mermaid-block\"") && advPdfHtml.contains("<svg "), "macOS PDF 导出 HTML 应内嵌离线 Mermaid 矢量 SVG")
+        check(advPdfHtml.contains("class=\"footnote-ref\"") && advPdfHtml.contains("class=\"footnote-def\""), "macOS PDF 导出 HTML 应包含脚注上标与定义")
+
+        let slashQ = SlashCommandCatalog.detectSlashQuery("/mer")
+        check(slashQ == "mer", "SlashCommandCatalog 应检测 /mer")
+        check(SlashCommandCatalog.candidates(for: "mer").first?.id == "mermaid", "SlashCommandCatalog 应匹配 Mermaid 模板")
+
+        if failures.isEmpty { print("M2_FEATURES_SELFTEST PASS") }
+        return failures
+    }
+
+    // MARK: - M3 Feature Self-Tests (JSON Canvas 1.0, SVG, Ego-Hop Graph, Database Table, v2.1.0)
+
+    private static func runM3SelfTests(baseRoot: URL) -> [String] {
+        var failures: [String] = []
+        func check(_ ok: Bool, _ msg: String) {
+            if !ok { failures.append("M3: \(msg)") }
+        }
+
+        // 1. JSON Canvas 1.0 export + round-trip import (including external Obsidian file/link/group nodes)
+        let card1 = CanvasCard(id: "c1", title: "核心模块", content: "JSON Canvas 1.0 & SVG", noteRefTitle: "架构", x: 100, y: 80, colorTag: .rose)
+        let card2 = CanvasCard(id: "c2", title: "表格视图", content: "CSV 导出", x: 420, y: 140, colorTag: .teal)
+        let edge1 = CanvasEdge(id: "e1", fromID: "c1", toID: "c2", label: "驱动")
+        let board = CanvasBoard(id: "b-m3", vaultID: "v-m3", title: "白板 <M3>", cards: [card1, card2], edges: [edge1], createdAt: Date(), updatedAt: Date())
+
+        do {
+            let jsonCanvas = try LexiVisualExportService.exportCanvasToJsonCanvas(board)
+            check(jsonCanvas.contains("\"nodes\"") && jsonCanvas.contains("\"edges\""), "JSON Canvas 1.0 导出应包含 nodes 与 edges")
+            let imported = try LexiVisualExportService.importCanvasFromJsonCanvas(jsonCanvas, vaultID: "v-m3", title: "回环白板")
+            check(imported.cards.count == 2 && imported.edges.count == 1, "JSON Canvas 回环导入应保留 2 张卡片与 1 条连线")
+            check(imported.cards.first?.title == "核心模块" && imported.cards.first?.colorTag == NoteColorTag.rose, "回环导入应还原标题与配色")
+            check(imported.edges.first?.label == "驱动", "回环导入应还原连线标签")
+
+            let obsJson = """
+            {
+              "nodes": [
+                {"id": "nf", "type": "file", "file": "文档/规范.md", "x": 0, "y": 0, "color": "5"},
+                {"id": "nl", "type": "link", "url": "https://jsoncanvas.org", "x": 300, "y": 0, "color": "2"},
+                {"id": "ng", "type": "group", "label": "分组 <1>", "x": 0, "y": 220}
+              ],
+              "edges": [{"id": "oe1", "fromNode": "nf", "toNode": "nl", "label": "引用"}]
+            }
+            """
+            let obsBoard = try LexiVisualExportService.importCanvasFromJsonCanvas(obsJson, vaultID: "v-m3", title: "Obsidian")
+            check(obsBoard.cards.count == 3, "应兼容导入 Obsidian file/link/group 节点")
+            check(obsBoard.cards[0].title == "规范" && obsBoard.cards[0].colorTag == NoteColorTag.indigo, "file 节点应解析无后缀标题与颜色 5->indigo")
+            check(obsBoard.cards[1].content == "https://jsoncanvas.org", "link 节点应保留 URL")
+        } catch {
+            failures.append("M3 JSON Canvas 导入异常：\(error.localizedDescription)")
+        }
+
+        // 2. Standalone SVG exports for Canvas, MindMap & Graph
+        let canvasSvg = LexiVisualExportService.exportCanvasToSvg(board, dark: true)
+        check(canvasSvg.hasPrefix("<svg ") && canvasSvg.hasSuffix("</svg>") && canvasSvg.contains("JSON Canvas 1.0 &amp; SVG"), "Canvas SVG 应正确转义并输出有效 SVG")
+
+        let rootNode = MindNode(id: "mr", parentID: "", text: "知萤 2.1 <核心>", order: 0, colorTag: .purple)
+        let childNode = MindNode(id: "mc", parentID: "mr", text: "矢量导出", order: 1, colorTag: .teal)
+        let mindMap = MindMap(id: "mm-m3", vaultID: "v-m3", title: "路线图", layout: .right, rootNodeID: "mr", nodes: [rootNode, childNode], favorite: false, createdAt: Date(), updatedAt: Date())
+        let mindSvg = LexiVisualExportService.exportMindMapToSvg(mindMap, dark: false)
+        check(mindSvg.hasPrefix("<svg ") && mindSvg.contains("知萤 2.1 &lt;核心&gt;") && mindSvg.contains("矢量导出"), "MindMap SVG 应包含根节点与子节点")
+
+        // 3. GraphFilterEngine 1-hop / 2-hop ego neighborhood & SVG export
+        let gNodes = [
+            GraphNode(id: "A", title: "中心", notebook: "核心", colorTag: .purple, degree: 1),
+            GraphNode(id: "B", title: "一跳", notebook: "核心", colorTag: .indigo, degree: 2),
+            GraphNode(id: "C", title: "二跳", notebook: "扩展", colorTag: .teal, degree: 2),
+            GraphNode(id: "D", title: "三跳", notebook: "扩展", colorTag: .amber, degree: 1),
+            GraphNode(id: "Z", title: "孤立", notebook: "归档", colorTag: .rose, degree: 0)
+        ]
+        let gEdges = [
+            GraphEdge(id: "ab", source: "A", target: "B"),
+            GraphEdge(id: "bc", source: "B", target: "C"),
+            GraphEdge(id: "cd", source: "C", target: "D")
+        ]
+        check(GraphFilterEngine.egoNeighborhood(from: "A", edges: gEdges, maxHops: 1) == Set(["A", "B"]), "GraphFilterEngine 1 跳邻域应为 A,B")
+        check(GraphFilterEngine.egoNeighborhood(from: "A", edges: gEdges, maxHops: 2) == Set(["A", "B", "C"]), "GraphFilterEngine 2 跳邻域应为 A,B,C")
+        let visibleHop1 = GraphFilterEngine.visibleNodeIDs(nodes: gNodes, edges: gEdges, query: "", notebook: "", unconnectedOnly: false, focusID: "A", maxHops: 1)
+        check(visibleHop1 == Set(["A", "B"]), "visibleNodeIDs 应应用 1 跳筛选")
+        let visibleOrphans = GraphFilterEngine.visibleNodeIDs(nodes: gNodes, edges: gEdges, query: "", notebook: "", unconnectedOnly: true, focusID: nil, maxHops: 0)
+        check(visibleOrphans == Set(["Z"]), "visibleNodeIDs 应仅返回孤立节点 Z")
+
+        let gPos: [String: CGPoint] = ["A": CGPoint(x: 120, y: 120), "B": CGPoint(x: 300, y: 180)]
+        let graphSvg = LexiVisualExportService.exportGraphToSvg(nodes: Array(gNodes.prefix(2)), edges: [gEdges[0]], positions: gPos, size: CGSize(width: 600, height: 400))
+        check(graphSvg.hasPrefix("<svg ") && graphSvg.contains("中心") && graphSvg.contains("<line "), "Graph SVG 应包含节点与连线")
+
+        // 4. VaultDatabaseEngine dynamic columns, filtering, sorting & RFC-4180 CSV export
+        let dn1 = Note(
+            id: "db-1",
+            vaultID: "v-m3",
+            notebook: "工程",
+            title: "发布清单, \"2.1\"",
+            content: "---\nstatus: done\n---\n核心发布任务",
+            tags: ["release", "v2.1"],
+            properties: [NoteProperty(key: "priority", value: "P0"), NoteProperty(key: "owner", value: "Core")],
+            pinned: true,
+            updatedAt: Date(timeIntervalSince1970: 1_760_000_000)
+        )
+        let dn2 = Note(
+            id: "db-2",
+            vaultID: "v-m3",
+            notebook: "研究",
+            title: "图谱实验",
+            content: "一跳与二跳实验详细分析正文",
+            tags: ["graph"],
+            properties: [NoteProperty(key: "priority", value: "P1")],
+            updatedAt: Date(timeIntervalSince1970: 1_760_000_100)
+        )
+        let dnTrash = Note(
+            id: "db-trash",
+            vaultID: "v-m3",
+            notebook: "归档",
+            title: "已删除",
+            properties: [NoteProperty(key: "ghost", value: "1")],
+            trashedAt: Date()
+        )
+        let cols = VaultDatabaseEngine.discoverPropertyColumns(notes: [dn1, dn2, dnTrash])
+        check(cols.first == "priority" && cols.contains("status") && !cols.contains("ghost"), "Database 列发现应聚合结构化属性与 Frontmatter 并忽略回收站")
+        let sortedRows = VaultDatabaseEngine.queryRows(
+            notes: [dn1, dn2, dnTrash],
+            query: VaultDatabaseQuery(sortBy: .updatedAt, sortPropertyKey: "priority", ascending: true)
+        )
+        check(sortedRows.map(\.id) == ["db-1", "db-2"], "Database 应按自定义属性 priority 升序排列")
+        let csv = VaultDatabaseEngine.exportCsv(rows: sortedRows, propertyColumns: cols)
+        check(csv.hasPrefix("\u{FEFF}") && csv.contains("\"发布清单, \"\"2.1\"\"\"") && csv.contains("P0") && csv.contains("done"), "CSV 导出应带 UTF-8 BOM 并遵循 RFC-4180 转义")
+
+        if failures.isEmpty { print("M3_FEATURES_SELFTEST PASS") }
         return failures
     }
 }

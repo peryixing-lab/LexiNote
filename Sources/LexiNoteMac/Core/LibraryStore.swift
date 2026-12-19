@@ -41,6 +41,9 @@ final class LibraryStore: ObservableObject {
     @Published var loadWarnings: [String] = []
     @Published var recoveredDrafts: [CrashRecoveryDraft] = []
     @Published var pendingConflicts: [String: NoteConflictInfo] = [:]
+    // Only a successful explicit keep-mine decision authorizes overwriting this exact remote revision.
+    var resolvedExternalRevisions: [String: String] = [:]
+    @Published private(set) var externalReloadRevision: Int = 0
 
     var historyPolicy: HistoryRetentionPolicy = .default
     /// Optional test hook passed through to atomic file writes for fault injection.
@@ -57,6 +60,7 @@ final class LibraryStore: ObservableObject {
     private var lastEditorWindowID: [String: UUID] = [:]
     private var autosaveTimer: Timer?
     private var walDebounceTask: Task<Void, Never>?
+    private var fileWatcher: VaultFileWatcher?
 
     init(storageRoot: URL? = nil, inMemory: Bool = false, seedDemo: Bool = true) {
         self.isSnapshot = inMemory
@@ -81,6 +85,7 @@ final class LibraryStore: ObservableObject {
         } else {
             prepareStorage()
             loadLibrary()
+            startFileWatcher()
         }
         startAutosave()
     }
@@ -88,6 +93,7 @@ final class LibraryStore: ObservableObject {
     deinit {
         autosaveTimer?.invalidate()
         walDebounceTask?.cancel()
+        fileWatcher?.stop()
     }
 
     static func defaultStorageRoot() -> URL {
@@ -129,6 +135,7 @@ final class LibraryStore: ObservableObject {
         vaults[idx].folderPath = folderURL.path
         saveVaults()
         loadLibrary()
+        refreshFileWatchers()
         if !FileManager.default.isWritableFile(atPath: folderURL.path) {
             loadWarnings.append("工作区目录暂无写入权限：\(folderURL.lastPathComponent)")
         }
@@ -141,6 +148,7 @@ final class LibraryStore: ObservableObject {
     func registerFolderWorkspace(name: String, folderURL: URL) -> Vault {
         if let existing = vaults.first(where: { $0.folderPath == folderURL.path }) {
             loadLibrary()
+            refreshFileWatchers()
             return existing
         }
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? folderURL.lastPathComponent : name
@@ -152,7 +160,127 @@ final class LibraryStore: ObservableObject {
         vaults.append(vault)
         saveVaults()
         loadLibrary()
+        refreshFileWatchers()
         return vault
+    }
+
+    // MARK: External File Watching (`FSEvents`)
+
+    private func startFileWatcher() {
+        guard !isSnapshot else { return }
+        let watcher = VaultFileWatcher { [weak self] vaultID in
+            Task { @MainActor [weak self] in
+                self?.syncExternalChanges(inVault: vaultID)
+            }
+        }
+        fileWatcher = watcher
+        refreshFileWatchers()
+    }
+
+    func refreshFileWatchers() {
+        guard !isSnapshot, let watcher = fileWatcher else { return }
+        var folderMap: [String: URL] = [:]
+        for vault in vaults {
+            folderMap[vault.id] = vaultFolder(vault)
+        }
+        watcher.watch(vaultFolders: folderMap)
+    }
+
+    /// Incrementally reconciles external disk edits/creates/deletes in one vault without clobbering dirty drafts.
+    @discardableResult
+    func syncExternalChanges(inVault vaultID: String) -> Bool {
+        guard !isSnapshot, let vault = vault(vaultID) else { return false }
+        var scanWarnings: [String] = []
+        let diskNotes = scanNotes(in: vault, warnings: &scanWarnings)
+        let dirtyIDs = Set(dirtyNotes.keys).union(unsavedManualNotes).union(pendingWalNotes.keys)
+
+        var diskByID: [String: Note] = [:]
+        for item in diskNotes {
+            diskByID[item.id] = item
+        }
+
+        var changed = false
+
+        // 1. Update existing notes & insert newly created disk notes.
+        for diskNote in diskNotes {
+            let diskHash = NoteHistoryHash.computeNoteHash(diskNote)
+            if let idx = notes.firstIndex(where: { $0.id == diskNote.id }) {
+                let knownBase = diskBaseHashes[diskNote.id]
+                guard knownBase != diskHash else { continue }
+                if dirtyIDs.contains(diskNote.id) {
+                    let current = notes[idx]
+                    if pendingConflicts[diskNote.id]?.theirsContent != diskNote.content {
+                        _ = historyStore.recordRevision(for: current, reason: .conflictBackup, policy: historyPolicy)
+                        pendingConflicts[diskNote.id] = NoteConflictInfo(
+                            noteID: diskNote.id,
+                            sourceLabel: "外部文件变更",
+                            mineTitle: current.title,
+                            mineContent: current.content,
+                            mineTags: current.tags,
+                            mineProperties: current.properties,
+                            mineNotebook: current.notebook,
+                            theirsTitle: diskNote.title,
+                            theirsContent: diskNote.content,
+                            theirsTags: diskNote.tags,
+                            theirsProperties: diskNote.properties,
+                            theirsNotebook: diskNote.notebook,
+                            detectedAt: Date()
+                        )
+                        saveState = .failed("检测到「\(current.displayTitle)」在磁盘上已被外部修改，已保留当前草稿等待处理")
+                        changed = true
+                    }
+                } else {
+                    var updated = diskNote
+                    updated.lastAccessedAt = noteAccessedAt[diskNote.id] ?? notes[idx].lastAccessedAt
+                    notes[idx] = updated
+                    diskBaseHashes[diskNote.id] = diskHash
+                    committedNotes[diskNote.id] = updated
+                    pendingConflicts.removeValue(forKey: diskNote.id)
+                    changed = true
+                }
+            } else {
+                notes.append(diskNote)
+                diskBaseHashes[diskNote.id] = diskHash
+                committedNotes[diskNote.id] = diskNote
+                changed = true
+            }
+        }
+
+        // 2. Remove clean notes deleted externally on disk.
+        let removedIDs = notes.filter { note in
+            note.vaultID == vaultID && diskByID[note.id] == nil && !dirtyIDs.contains(note.id)
+        }.map(\.id)
+        if !removedIDs.isEmpty {
+            let removedSet = Set(removedIDs)
+            notes.removeAll { removedSet.contains($0.id) }
+            for id in removedIDs {
+                diskBaseHashes.removeValue(forKey: id)
+                committedNotes.removeValue(forKey: id)
+                pendingConflicts.removeValue(forKey: id)
+            }
+            changed = true
+        }
+
+        // 3. Reconcile mind maps and canvases in this vault.
+        let diskMaps = loadMaps(in: vault, warnings: &scanWarnings)
+        let currentVaultMaps = maps.filter { $0.vaultID == vaultID }
+        if diskMaps != currentVaultMaps {
+            maps.removeAll { $0.vaultID == vaultID }
+            maps.append(contentsOf: diskMaps)
+            changed = true
+        }
+        let diskCanvases = loadCanvases(in: vault, warnings: &scanWarnings)
+        let currentVaultCanvases = canvases.filter { $0.vaultID == vaultID }
+        if diskCanvases != currentVaultCanvases {
+            canvases.removeAll { $0.vaultID == vaultID }
+            canvases.append(contentsOf: diskCanvases)
+            changed = true
+        }
+
+        if changed {
+            externalReloadRevision &+= 1
+        }
+        return changed
     }
 
     // MARK: Storage bootstrapping
@@ -292,6 +420,7 @@ final class LibraryStore: ObservableObject {
                 try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             }
             saveVaults()
+            refreshFileWatchers()
         }
         return vault
     }
@@ -507,6 +636,35 @@ final class LibraryStore: ObservableObject {
         pendingConflicts[noteID] = conflict
         saveState = .failed("检测到其他窗口对「\(current.displayTitle)」的并发修改，已保留双方版本等待处理")
         return conflict
+    }
+
+    /// Registers a conflict from an external sync engine (e.g. WebDAV) without clobbering the local note.
+    func registerExternalConflict(
+        noteID: String,
+        sourceLabel: String,
+        theirsTitle: String,
+        theirsContent: String,
+        theirsTags: [String],
+        theirsNotebook: String
+    ) {
+        guard let current = notes.first(where: { $0.id == noteID }) else { return }
+        _ = historyStore.recordRevision(for: current, reason: .conflictBackup, policy: historyPolicy)
+        pendingConflicts[noteID] = NoteConflictInfo(
+            noteID: noteID,
+            sourceLabel: sourceLabel,
+            mineTitle: current.title,
+            mineContent: current.content,
+            mineTags: current.tags,
+            mineProperties: current.properties,
+            mineNotebook: current.notebook,
+            theirsTitle: theirsTitle,
+            theirsContent: theirsContent,
+            theirsTags: theirsTags,
+            theirsProperties: current.properties,
+            theirsNotebook: theirsNotebook,
+            detectedAt: Date()
+        )
+        saveState = .failed("检测到「\(current.displayTitle)」存在\(sourceLabel)，已保留本地版本等待处理")
     }
 
     func scheduleSave(_ id: String,
@@ -771,6 +929,7 @@ final class LibraryStore: ObservableObject {
 
         updated.path = relative
         let text = NoteCodec.encode(updated)
+        fileWatcher?.suppress(url: target)
         do {
             try LexiSafeIO.atomicWriteText(text, to: target, hook: writeHook)
         } catch {
@@ -875,7 +1034,9 @@ final class LibraryStore: ObservableObject {
             if case .saved(let saved) = persistWithOutcome(current, fallbackNotebook: fallbackNotebook, forceOverwrite: true) {
                 notes[index] = saved
                 dirtyNotes.removeValue(forKey: noteID)
+                unsavedManualNotes.remove(noteID)
                 pendingConflicts.removeValue(forKey: noteID)
+                resolvedExternalRevisions[noteID] = conflict.externalRevision
                 lastEditorWindowID[noteID] = windowID
                 saveState = .saved(Date())
                 return saved
@@ -900,6 +1061,7 @@ final class LibraryStore: ObservableObject {
             if case .saved(let saved) = persistWithOutcome(current, fallbackNotebook: fallbackNotebook, forceOverwrite: true) {
                 notes[index] = saved
                 dirtyNotes.removeValue(forKey: noteID)
+                unsavedManualNotes.remove(noteID)
                 pendingConflicts.removeValue(forKey: noteID)
                 lastEditorWindowID[noteID] = windowID
                 saveState = .saved(Date())
@@ -1070,30 +1232,40 @@ final class LibraryStore: ObservableObject {
         safeDocumentURL(in: "白板", id: id, ext: "canvas.json", vault: vault)
     }
 
-    func saveMap(_ map: MindMap) {
-        guard !isSnapshot, let vault = vault(map.vaultID),
-              let url = safeDocumentURL(in: "思维导图", id: map.id, ext: "mindmap.json", vault: vault) else { return }
+    @discardableResult
+    func saveMap(_ map: MindMap) -> Bool {
+        if isSnapshot { return true }
+        guard let vault = vault(map.vaultID),
+              let url = safeDocumentURL(in: "思维导图", id: map.id, ext: "mindmap.json", vault: vault) else { return false }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        fileWatcher?.suppress(url: url)
         do {
             let data = try encoder.encode(map)
             try LexiSafeIO.atomicWriteData(data, to: url, hook: writeHook)
+            return true
         } catch {
             saveState = .failed(LexiSafeIO.friendlyWriteError(error, target: map.title))
         }
+        return false
     }
 
-    func saveCanvas(_ board: CanvasBoard) {
-        guard !isSnapshot, let vault = vault(board.vaultID),
-              let url = safeDocumentURL(in: "白板", id: board.id, ext: "canvas.json", vault: vault) else { return }
+    @discardableResult
+    func saveCanvas(_ board: CanvasBoard) -> Bool {
+        if isSnapshot { return true }
+        guard let vault = vault(board.vaultID),
+              let url = safeDocumentURL(in: "白板", id: board.id, ext: "canvas.json", vault: vault) else { return false }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        fileWatcher?.suppress(url: url)
         do {
             let data = try encoder.encode(board)
             try LexiSafeIO.atomicWriteData(data, to: url, hook: writeHook)
+            return true
         } catch {
             saveState = .failed(LexiSafeIO.friendlyWriteError(error, target: board.title))
         }
+        return false
     }
 
     func importAttachment(from sourceURL: URL, for note: Note?, in vault: Vault) -> (relativePath: String, fileName: String, isImage: Bool)? {

@@ -156,6 +156,12 @@ struct RootView: View {
                 NoteHistorySheet(model: model, settings: settings, noteID: noteID)
             }
         }
+        .sheet(isPresented: $model.vaultFindReplaceVisible) {
+            VaultFindReplaceSheet(model: model, settings: settings)
+        }
+        .sheet(isPresented: $model.databaseTableVisible) {
+            VaultDatabaseSheet(model: model, settings: settings)
+        }
         .transaction { transaction in
             if !settings.animateAppearance || settings.reduceMotion {
                 transaction.disablesAnimations = true
@@ -611,7 +617,10 @@ private struct RailButton: View {
     @State private var hovering = false
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            LexiTooltipController.shared.hide(ownerID: nil)
+            action()
+        } label: {
             Image(systemName: symbol)
                 .font(.system(size: 19, weight: .regular))
                 .foregroundStyle(active ? palette.brand : (tint ?? palette.textSecondary))
@@ -625,7 +634,7 @@ private struct RailButton: View {
         }
         .buttonStyle(LexiPressButtonStyle())
         .onHover { hovering = $0 }
-        .help(label)
+        .lexiTooltip(label, edge: .trailing)
     }
 }
 
@@ -640,6 +649,7 @@ struct SidebarView: View {
     @State private var hoveredNotebook: String?
     @State private var hoveredNoteID: String?
     @State private var switcherOpen = false
+    @State private var semanticSearchMode = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -676,9 +686,43 @@ struct SidebarView: View {
     }
 
     private var search: some View {
-        LexiSearchField(text: $model.searchText, placeholder: "搜索 · tag: type: ...")
-            .padding(.horizontal, 12)
-            .padding(.bottom, 14)
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                LexiSearchField(
+                    text: $model.searchText,
+                    placeholder: semanticSearchMode ? "本机语义检索（支持自然语言）…" : "搜索 · tag: type: ..."
+                )
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        semanticSearchMode.toggle()
+                    }
+                } label: {
+                    Image(systemName: semanticSearchMode ? "sparkles" : "sparkle.magnifyingglass")
+                        .font(.system(size: 11.5, weight: semanticSearchMode ? .semibold : .regular))
+                        .foregroundStyle(semanticSearchMode ? palette.brandInk : palette.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(semanticSearchMode ? palette.brandSoft : palette.softSurface)
+                        )
+                }
+                .buttonStyle(.plain)
+                .lexiTooltip(semanticSearchMode ? "本机语义检索（点击切回关键词）" : "切换为本机语义向量检索", edge: .bottom)
+            }
+            if semanticSearchMode {
+                HStack(spacing: 4) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 9.5))
+                    Text("本机离线语义检索 · 向量缓存在本地")
+                        .font(.system(size: 10))
+                    Spacer()
+                }
+                .foregroundStyle(palette.brandInk)
+                .padding(.horizontal, 4)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
     }
 
     private var quickActions: some View {
@@ -701,11 +745,24 @@ struct SidebarView: View {
                 Text("模板")
                     .font(.system(size: 12))
                     .foregroundStyle(palette.brand)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .frame(height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            Button {
+                model.databaseTableVisible = true
+            } label: {
+                Text("表格")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.brand)
+                    .padding(.horizontal, 8)
+                    .frame(height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .lexiTooltip("工作区属性表格与 CSV 导出 (⇧⌘B)", edge: .bottom)
 
             Spacer(minLength: 0)
             sortMenu
@@ -787,7 +844,9 @@ struct SidebarView: View {
         let flatRecent = settings.sidebarSortMode == .accessed && trimmedQuery.isEmpty
         return ScrollView {
             LazyVStack(spacing: 4) {
-                if model.visibleNotes.isEmpty {
+                if semanticSearchMode && !trimmedQuery.isEmpty {
+                    semanticResultsList(query: trimmedQuery)
+                } else if model.visibleNotes.isEmpty {
                     emptyHint
                 } else if flatRecent {
                     ForEach(model.visibleNotes) { note in
@@ -798,7 +857,7 @@ struct SidebarView: View {
                         notebookGroup(group, unconnectedIDs: unconnectedIDs)
                     }
                 }
-                if !trimmedQuery.isEmpty {
+                if !trimmedQuery.isEmpty && !semanticSearchMode {
                     searchSummary
                 }
                 if model.searchText.isEmpty && !model.favoritesOnly && !model.unconnectedOnly {
@@ -810,6 +869,79 @@ struct SidebarView: View {
         }
         .scrollIndicators(.hidden)
         .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    @ViewBuilder
+    private func semanticResultsList(query: String) -> some View {
+        let scoped = model.notes.filter { !$0.isTrashed && $0.vaultID == model.activeVaultID }
+        let hits = LexiSemanticIndex.shared.searchVault(
+            notes: scoped,
+            query: query,
+            limit: 15,
+            storageRoot: model.library.storageRoot,
+            vaultID: model.activeVaultID
+        )
+        if hits.isEmpty {
+            Text("未找到语义相近的笔记，换个描述或切回关键词检索试试。")
+                .font(.system(size: 12))
+                .foregroundStyle(palette.textSecondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+        } else {
+            ForEach(hits) { hit in
+                Button {
+                    model.openNote(hit.fileID)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(hit.title)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.textPrimary)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(max(1, min(99, Int((hit.score * 100).rounded()))))%")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(palette.brandInk)
+                                .padding(.horizontal, 6)
+                                .frame(height: 17)
+                                .background(Capsule().fill(palette.brandSoft))
+                        }
+                        if !hit.snippet.isEmpty {
+                            Text(hit.snippet)
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(2)
+                        }
+                        Text(hit.engine == "nl+tfidf" ? "NaturalLanguage 混合" : "CJK 离线语义")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.textSecondary.opacity(0.75))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(model.currentNote?.id == hit.fileID ? palette.workspaceSelection : palette.surface.opacity(0.65))
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 9.5))
+                Text("语义召回 \(hits.count) 篇相关笔记")
+                    .font(.system(size: 10.5))
+                Spacer()
+                Button("清除") { model.searchText = "" }
+                    .font(.system(size: 10.5))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.brandInk)
+            }
+            .foregroundStyle(palette.textSecondary)
+            .padding(.horizontal, 6)
+            .padding(.top, 6)
+        }
     }
 
     private var emptyHint: some View {

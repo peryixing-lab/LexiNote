@@ -26,7 +26,7 @@ enum EditorCommand: String {
 }
 
 enum CommandAction {
-    case palette, quickSwitch
+    case palette, quickSwitch, vaultFindReplace, vaultDatabase
     case newNote, quickNote, studyNote, dailyNote, templates
     case save, exportPDF, exportMarkdown, exportMarkdownBundle, exportBackup, importMarkdown, rebuildIndex
     case closeTab, closeOthers, closeAll, duplicateNote, trashNote, copyPath, revealInFinder, versionHistory
@@ -182,6 +182,7 @@ enum CommandCatalog {
     static let all: [LexiCommand] = [
         LexiCommand(id: "palette", title: "打开命令面板", group: "通用", shortcut: "⌘K", symbol: "command", action: .palette),
         LexiCommand(id: "switcher", title: "快速切换文档", group: "通用", shortcut: "⌘P", symbol: "arrow.left.arrow.right", action: .quickSwitch),
+        LexiCommand(id: "vault-find-replace", title: "跨笔记查找与替换", group: "通用", shortcut: "⇧⌘F", symbol: "magnifyingglass.circle", action: .vaultFindReplace),
         LexiCommand(id: "save", title: "保存当前文件", group: "文件", shortcut: "⌘S", symbol: "square.and.arrow.down", action: .save),
         LexiCommand(id: "new", title: "新建 Markdown 笔记", group: "文件", shortcut: "⌘N", symbol: "doc.badge.plus", action: .newNote),
         LexiCommand(id: "quick", title: "新建快速笔记", group: "文件", shortcut: "⇧⌘N", symbol: "bolt.badge.plus", action: .quickNote),
@@ -272,6 +273,7 @@ enum CommandCatalog {
         LexiCommand(id: "canvas", title: "新建白板", group: "知识库", shortcut: "", symbol: "rectangle.3.group", action: .newCanvas),
         LexiCommand(id: "convert", title: "将当前笔记转为思维导图", group: "知识库", shortcut: "", symbol: "arrow.triangle.branch", action: .convertToMap),
         LexiCommand(id: "graph", title: "打开笔记关联图谱", group: "知识库", shortcut: "⌘G", symbol: "circle.hexagongrid", action: .graph),
+        LexiCommand(id: "vault-database", title: "笔记属性表格视图（Database）", group: "知识库", shortcut: "⇧⌘B", symbol: "tablecells", action: .vaultDatabase),
         LexiCommand(id: "trash", title: "打开回收站", group: "知识库", shortcut: "", symbol: "trash", action: .trash),
 
         LexiCommand(id: "settings", title: "打开设置", group: "通用", shortcut: "⌘,", symbol: "gearshape", action: .settings),
@@ -351,6 +353,10 @@ enum CommandRouter {
             model.presentCommandPalette()
         case .quickSwitch:
             model.presentQuickSwitch()
+        case .vaultFindReplace:
+            model.vaultFindReplaceVisible = true
+        case .vaultDatabase:
+            model.databaseTableVisible = true
         case .newNote:
             model.createNote(title: "无标题笔记", type: .markdown)
         case .quickNote:

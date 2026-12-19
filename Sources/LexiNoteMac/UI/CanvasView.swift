@@ -84,6 +84,16 @@ struct CanvasWorkspaceView: View {
                     if let selectedCard { delete(card: selectedCard) }
                 }
                 Button("整理卡片位置") { tidyCards() }
+                Divider()
+                Button("导出为 Obsidian .canvas (JSON Canvas)…") {
+                    model.exportCanvasJsonCanvas(current)
+                }
+                Button("导入 .canvas 文件…") {
+                    model.importCanvasJsonCanvas()
+                }
+                Button("导出矢量 SVG…") {
+                    model.exportCanvasSVG(current)
+                }
             } label: {
                 Text("更多")
                     .font(.system(size: 11.5))

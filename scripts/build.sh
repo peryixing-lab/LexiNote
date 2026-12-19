@@ -10,6 +10,18 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$CACHE"
 
 SOURCES=$(find "$ROOT/Sources/LexiNoteMac" -name '*.swift' | sort)
 
+# Prefer full Xcode toolchain when active developer dir is CommandLineTools (needed for SwiftUI macros).
+if [ -z "${DEVELOPER_DIR:-}" ]; then
+  ACTIVE_DEV="$(xcode-select -p 2>/dev/null || true)"
+  if [ "$ACTIVE_DEV" = "/Library/Developer/CommandLineTools" ]; then
+    if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+      export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+    elif [ -d "/Applications/Xcode-beta.app/Contents/Developer" ]; then
+      export DEVELOPER_DIR="/Applications/Xcode-beta.app/Contents/Developer"
+    fi
+  fi
+fi
+
 echo "▸ Compiling $(echo "$SOURCES" | wc -l | tr -d ' ') Swift files (arm64, macOS 14+)…"
 TMPDIR="$CACHE" xcrun swiftc \
   -parse-as-library \
@@ -18,7 +30,7 @@ TMPDIR="$CACHE" xcrun swiftc \
   -target arm64-apple-macos14.0 \
   -disable-sandbox \
   -module-cache-path "$CACHE/modcache" \
-  -framework SwiftUI -framework AppKit -framework WebKit -framework PDFKit -framework UniformTypeIdentifiers \
+  -framework SwiftUI -framework AppKit -framework WebKit -framework PDFKit -framework UniformTypeIdentifiers -framework Security -framework CoreServices -framework NaturalLanguage \
   $SOURCES \
   -o "$APP/Contents/MacOS/LexiNote"
 

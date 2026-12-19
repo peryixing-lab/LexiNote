@@ -23,6 +23,7 @@ enum LiveBlockKind: Equatable {
         case .table: return .table
         case .math: return .math
         case .image: return .image
+        case .embed, .footnoteDef: return .paragraph
         case .divider: return .divider
         }
     }

@@ -660,6 +660,9 @@ final class LexiPdfExportService: NSObject, WKNavigationDelegate {
             }
             return "<blockquote>\(innerHtml)</blockquote>"
         case .code(let language, let code):
+            if MermaidRenderer.isMermaidLanguage(language) {
+                return "<div class=\"mermaid-block\" style=\"margin:12px 0;text-align:center;\">\(MermaidRenderer.renderSvg(code, dark: false))</div>"
+            }
             let label = language.isEmpty ? "TEXT" : language.uppercased()
             return "<div class=\"code-block\"><div class=\"code-lang\">\(escapeHtml(label))</div><pre><code>\(escapeHtml(code))</code></pre></div>"
         case .table(let headers, let rows):
@@ -680,6 +683,11 @@ final class LexiPdfExportService: NSObject, WKNavigationDelegate {
             }
             let caption = alt.isEmpty ? "" : "<figcaption>\(escapeHtml(alt))</figcaption>"
             return "<figure class=\"note-img\"><img src=\"\(escapeHtmlAttribute(imgSrc))\" alt=\"\(escapeHtmlAttribute(alt))\">\(caption)</figure>"
+        case .embed(let target, let anchor, let alias):
+            let label = alias.isEmpty ? (anchor.map { "\(target)#\($0)" } ?? target) : alias
+            return "<div class=\"callout\"><div class=\"callout-kind\">↗ 嵌入笔记</div><div>\(escapeHtml(label))</div></div>"
+        case .footnoteDef(let id, let content):
+            return "<div class=\"footnote-def\" style=\"font-size:12px;color:#666;margin:4px 0;\"><strong>[^\(escapeHtml(id))]</strong> \(renderInlines(content))</div>"
         case .divider:
             return "<hr>"
         }
@@ -714,6 +722,8 @@ final class LexiPdfExportService: NSObject, WKNavigationDelegate {
                 return "<span data-tex=\"\(escapeHtmlAttribute(formula))\" data-display=\"0\">\(fallback)</span>"
             case .tag(let tag):
                 return "<span class=\"tag\">#\(escapeHtml(tag))</span>"
+            case .footnoteRef(let id):
+                return "<sup class=\"footnote-ref\">[\(escapeHtml(id))]</sup>"
             case .lineBreak:
                 return "<br>"
             }

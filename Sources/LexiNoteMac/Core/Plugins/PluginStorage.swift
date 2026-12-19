@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Security
 
 final class PluginStorage {
     private struct CredentialDocument: Codable {
@@ -6,9 +8,18 @@ final class PluginStorage {
         var records: [String: String] = [:]
     }
 
+    private struct EncryptedCredentialEnvelope: Codable {
+        var version: Int = 2
+        var cipher: String = "aes-256-gcm"
+        var keySource: String = "local-keyfile"
+        var sealed: String = ""
+    }
+
     private(set) var rootURL: URL
     private let ephemeral: Bool
+    private let useKeychain: Bool
     private let credentialLock = NSLock()
+    private var cachedMasterKey: (key: SymmetricKey, source: String)?
     private var memorySecrets: [String: [String: String]] = [:]
     private var memoryRegistry: [PluginRecord] = []
     private var memoryEnabled: [String: [String]] = [:]
@@ -16,9 +27,17 @@ final class PluginStorage {
     private var memoryPluginData: [String: [String: [String: String]]] = [:]
     private var memoryFiles: [String: [String: Data]] = [:]
 
-    init(storageRoot: URL, ephemeral: Bool = false) {
+    init(storageRoot: URL, ephemeral: Bool = false, useKeychain: Bool? = nil) {
         self.rootURL = storageRoot.appendingPathComponent(".plugins", isDirectory: true)
         self.ephemeral = ephemeral
+        if let explicit = useKeychain {
+            self.useKeychain = explicit
+        } else {
+            let envDisabled = ProcessInfo.processInfo.environment["LEXINOTE_DISABLE_KEYCHAIN"] == "1"
+            let selfTestMode = ProcessInfo.processInfo.arguments.contains("--selftest") ||
+                ProcessInfo.processInfo.arguments.contains("--snapshot")
+            self.useKeychain = !ephemeral && !envDisabled && !selfTestMode
+        }
         if !ephemeral {
             try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
         }
@@ -294,7 +313,7 @@ final class PluginStorage {
         try atomicWritePrivateFile(Data(json.utf8), to: bindingFileURL(pluginId: pluginId), mode: 0o600)
     }
 
-    /// Resolves a credential from host private storage (`0600` owner-only file), enforcing POSIX owner-only checks.
+    /// Resolves a credential from host private storage (`0600` AES-256-GCM sealed file; Keychain-wrapped master key when enabled).
     func resolveStoredSecret(pluginId: String, profileId: String) throws -> String {
         guard !pluginId.isEmpty, !profileId.isEmpty else { return "" }
         credentialLock.lock()
@@ -306,7 +325,10 @@ final class PluginStorage {
 
         let credURL = credentialsFileURL(pluginId: pluginId)
         if FileManager.default.fileExists(atPath: credURL.path) {
-            let doc = try readCredentialDocumentLocked(url: credURL)
+            let (doc, needsMigration) = try readCredentialDocumentLocked(url: credURL)
+            if needsMigration {
+                try? writeEncryptedCredentialDocumentLocked(doc, to: credURL)
+            }
             return doc.records[profileId] ?? ""
         }
 
@@ -346,7 +368,7 @@ final class PluginStorage {
 
         try ensurePrivateAiDir()
         let credURL = credentialsFileURL(pluginId: pluginId)
-        var doc = try readCredentialDocumentLocked(url: credURL)
+        var (doc, _) = try readCredentialDocumentLocked(url: credURL)
         // Absorb legacy flat `.secrets.json` if transitioning from 2.0.1
         let legacyURL = aiDir.appendingPathComponent("\(Self.safeKey(pluginId)).secrets.json")
         if FileManager.default.fileExists(atPath: legacyURL.path),
@@ -362,10 +384,7 @@ final class PluginStorage {
         } else {
             doc.records[profileId] = secret
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let payload = try encoder.encode(doc)
-        try atomicWritePrivateFile(payload, to: credURL, mode: 0o600)
+        try writeEncryptedCredentialDocumentLocked(doc, to: credURL)
         if FileManager.default.fileExists(atPath: legacyURL.path) {
             try? FileManager.default.removeItem(at: legacyURL)
         }
@@ -403,15 +422,140 @@ final class PluginStorage {
         }
     }
 
-    private func readCredentialDocumentLocked(url: URL) throws -> CredentialDocument {
+    private var localMasterKeyURL: URL {
+        aiDir.appendingPathComponent(".master.key")
+    }
+
+    private func keychainAccountIdentifier() -> String {
+        let digest = SHA256.hash(data: Data(rootURL.standardizedFileURL.path.utf8))
+        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "vault-master-v2-\(hex)"
+    }
+
+    private func loadKeychainMasterKeyData() -> Data? {
+        guard useKeychain else { return nil }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.lovexjy.lexinote.credential-key",
+            kSecAttrAccount as String: keychainAccountIdentifier(),
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data, data.count == 32 else {
+            return nil
+        }
+        return data
+    }
+
+    private func saveKeychainMasterKeyData(_ keyData: Data) -> Bool {
+        guard useKeychain, keyData.count == 32 else { return false }
+        let account = keychainAccountIdentifier()
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.lovexjy.lexinote.credential-key",
+            kSecAttrAccount as String: account
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, [kSecValueData as String: keyData] as CFDictionary)
+        if updateStatus == errSecSuccess { return true }
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = keyData
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        return addStatus == errSecSuccess
+    }
+
+    private func resolveMasterKeyLocked(createIfMissing: Bool) throws -> (key: SymmetricKey, source: String) {
+        if let cached = cachedMasterKey {
+            return cached
+        }
+        if let kcData = loadKeychainMasterKeyData() {
+            let entry = (SymmetricKey(data: kcData), "keychain")
+            cachedMasterKey = entry
+            return entry
+        }
+        if FileManager.default.fileExists(atPath: localMasterKeyURL.path) {
+            try assertOwnerOnlyPermissions(url: localMasterKeyURL)
+            let rawText = try String(contentsOf: localMasterKeyURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let keyData = Data(base64Encoded: rawText), keyData.count == 32 {
+                if saveKeychainMasterKeyData(keyData) {
+                    try? FileManager.default.removeItem(at: localMasterKeyURL)
+                    let entry = (SymmetricKey(data: keyData), "keychain")
+                    cachedMasterKey = entry
+                    return entry
+                }
+                let entry = (SymmetricKey(data: keyData), "local-keyfile")
+                cachedMasterKey = entry
+                return entry
+            }
+        }
+        guard createIfMissing else {
+            throw PluginHostError(PluginErrorCode.io, "无法定位加密主密钥")
+        }
+        let newKey = SymmetricKey(size: .bits256)
+        let keyData = newKey.withUnsafeBytes { Data($0) }
+        if saveKeychainMasterKeyData(keyData) {
+            let entry = (newKey, "keychain")
+            cachedMasterKey = entry
+            return entry
+        }
+        try ensurePrivateAiDir()
+        let b64 = Data(keyData.base64EncodedString().utf8)
+        try atomicWritePrivateFile(b64, to: localMasterKeyURL, mode: 0o600)
+        let entry = (newKey, "local-keyfile")
+        cachedMasterKey = entry
+        return entry
+    }
+
+    private func writeEncryptedCredentialDocumentLocked(_ doc: CredentialDocument, to url: URL) throws {
+        let (masterKey, keySource) = try resolveMasterKeyLocked(createIfMissing: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let plaintext = try encoder.encode(doc)
+        let sealedBox = try AES.GCM.seal(plaintext, using: masterKey)
+        guard let combined = sealedBox.combined else {
+            throw PluginHostError(PluginErrorCode.io, "无法封装加密凭据")
+        }
+        let envelope = EncryptedCredentialEnvelope(
+            version: 2,
+            cipher: "aes-256-gcm",
+            keySource: keySource,
+            sealed: combined.base64EncodedString()
+        )
+        let outEncoder = JSONEncoder()
+        outEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let payload = try outEncoder.encode(envelope)
+        try atomicWritePrivateFile(payload, to: url, mode: 0o600)
+    }
+
+    private func readCredentialDocumentLocked(url: URL) throws -> (doc: CredentialDocument, needsMigration: Bool) {
         guard FileManager.default.fileExists(atPath: url.path) else {
-            return CredentialDocument()
+            return (CredentialDocument(), false)
         }
         try assertOwnerOnlyPermissions(url: url)
         let data = try Data(contentsOf: url)
-        guard !data.isEmpty else { return CredentialDocument() }
+        guard !data.isEmpty else { return (CredentialDocument(), false) }
+        if let envelope = try? JSONDecoder().decode(EncryptedCredentialEnvelope.self, from: data),
+           envelope.version == 2,
+           envelope.cipher == "aes-256-gcm",
+           !envelope.sealed.isEmpty {
+            guard let combined = Data(base64Encoded: envelope.sealed) else {
+                throw PluginHostError(PluginErrorCode.io, "加密凭据格式损坏：\(url.lastPathComponent)")
+            }
+            let (masterKey, _) = try resolveMasterKeyLocked(createIfMissing: false)
+            do {
+                let box = try AES.GCM.SealedBox(combined: combined)
+                let decrypted = try AES.GCM.open(box, using: masterKey)
+                let doc = try JSONDecoder().decode(CredentialDocument.self, from: decrypted)
+                return (doc, false)
+            } catch {
+                throw PluginHostError(PluginErrorCode.io, "凭据解密失败：\(url.lastPathComponent)")
+            }
+        }
         if let doc = try? JSONDecoder().decode(CredentialDocument.self, from: data) {
-            return doc
+            return (doc, true)
         }
         throw PluginHostError(PluginErrorCode.io, "凭据文件损坏：\(url.lastPathComponent)")
     }

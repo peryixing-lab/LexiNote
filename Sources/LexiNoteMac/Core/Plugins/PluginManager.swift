@@ -344,6 +344,7 @@ final class PluginManager: ObservableObject {
     }
 
     private func teardownSession(pluginId: String) async {
+        aiService.cancelAllStreams(pluginId: pluginId)
         PluginCommandRegistry.shared.clear(pluginId: pluginId)
         PluginViewRegistry.shared.clear(pluginId: pluginId)
         eventSubscriptions.removeValue(forKey: pluginId)
@@ -619,6 +620,19 @@ final class PluginManager: ObservableObject {
             Task { @MainActor in
                 await session.applyTheme(palette: palette)
             }
+        }
+    }
+
+    func emitDirectEvent(to pluginId: String, event name: String, payloadJson: String) {
+        guard let session = sessions[pluginId] else { return }
+        let required = PluginCapability.requiredCapability(forEvent: name)
+        if !required.isEmpty && !hasGrantedCapability(pluginId: pluginId, capability: required) {
+            return
+        }
+        eventSeq &+= 1
+        let event = PluginRpcEvent(pluginId: pluginId, event: name, seq: eventSeq, payload: payloadJson)
+        Task { @MainActor in
+            await session.sendEvent(event)
         }
     }
 

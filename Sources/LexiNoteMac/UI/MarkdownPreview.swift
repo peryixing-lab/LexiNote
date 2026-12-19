@@ -262,6 +262,12 @@ enum MarkdownInlineBuilder {
                 run.font = .system(size: style.size - 0.5, weight: .medium)
                 run.foregroundColor = palette.brandInk
                 result.append(run)
+            case .footnoteRef(let id):
+                var run = AttributedString("[\(id)]")
+                run.font = .system(size: max(10, style.size - 3), weight: .semibold)
+                run.baselineOffset = 4
+                run.foregroundColor = palette.brandInk
+                result.append(run)
             case .lineBreak:
                 var run = AttributedString("\n")
                 run.font = font(for: style)
@@ -390,7 +396,8 @@ struct MarkdownPreview: View {
                                                    onEdit: liveEditing ? { onEditBlock?(block.line) } : nil) {
                                     BlockView(block: block, note: note, fontSize: fontSize, vaultURL: vaultURL,
                                               copiedBlock: $copiedBlock,
-                                              onOpenTarget: onOpenTarget, onToggleTodo: onToggleTodo)
+                                              onOpenTarget: onOpenTarget, onToggleTodo: onToggleTodo,
+                                              previewProvider: previewProvider)
                                 }
                                 .id(blockAnchor(block))
                             }
@@ -581,6 +588,7 @@ struct BlockView: View {
     @Binding var copiedBlock: String?
     let onOpenTarget: (String) -> Void
     let onToggleTodo: (Int) -> Void
+    var previewProvider: ((String, String?) -> LinkTargetPreview)? = nil
     var allowTextSelection: Bool = true
 
     private var scale: CGFloat { fontSize / 16 }
@@ -633,7 +641,11 @@ struct BlockView: View {
             }
 
         case .code(let language, let code):
-            CodeBlockView(language: language, code: code, copiedBlock: $copiedBlock, blockID: block.id, allowTextSelection: allowTextSelection)
+            if MermaidRenderer.isMermaidLanguage(language) {
+                MermaidDiagramView(code: code)
+            } else {
+                CodeBlockView(language: language, code: code, copiedBlock: $copiedBlock, blockID: block.id, allowTextSelection: allowTextSelection)
+            }
 
         case .table(let headers, let rows):
             TableBlock(headers: headers, rows: rows, fontSize: max(11.5, bodySize - 3))
@@ -643,6 +655,55 @@ struct BlockView: View {
 
         case .image(let alt, let source):
             ImageBlock(alt: alt, source: source, vaultURL: vaultURL)
+
+        case .embed(let target, let anchor, let alias):
+            let preview = previewProvider?(target, anchor)
+            let displayName = alias.isEmpty ? (anchor.map { "\(target)#\($0)" } ?? target) : alias
+            let fullTarget = anchor.map { "\(target)#\($0)" } ?? target
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.brand)
+                    Text(displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.brandInk)
+                    Spacer()
+                    Button("打开源笔记 ↗") {
+                        onOpenTarget(fullTarget)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.brand)
+                }
+                if let preview, preview.exists {
+                    Text(preview.snippet.isEmpty ? "（源笔记暂无正文）" : preview.snippet)
+                        .font(.system(size: max(13, bodySize - 1.5)))
+                        .foregroundStyle(palette.textPrimary)
+                        .lineSpacing(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text("未找到嵌入笔记「\(target)」")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.textSecondary)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.softSurface))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.brand.opacity(0.28), lineWidth: 1))
+
+        case .footnoteDef(let id, let content):
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("[^\(id)]")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.brandInk)
+                MarkdownInlineText(inlines: content, size: max(12.5, bodySize - 2), color: palette.textSecondary, lineSpacing: 4, allowTextSelection: allowTextSelection)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.softSurface.opacity(0.75)))
 
         case .divider:
             Rectangle()

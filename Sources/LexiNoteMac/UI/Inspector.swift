@@ -96,19 +96,7 @@ struct InspectorContainer: View {
     }
 
     private func toolbarTabButton(symbol: String, help: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .regular))
-                .foregroundStyle(palette.textSecondary)
-                .frame(width: 30, height: 30)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(active ? palette.workspaceSelection : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(help)
+        InspectorTabIconButton(symbol: symbol, help: help, active: active, action: action)
     }
 
     // MARK: - Empty Outline State (Image 1)
@@ -860,5 +848,35 @@ private struct InspectorLinkCandidateRow: View {
             onOpen: { model.openNote(candidate.noteID) },
             isPresented: $showPreview
         ))
+    }
+}
+
+private struct InspectorTabIconButton: View {
+    @Environment(\.lexiPalette) private var palette
+    let symbol: String
+    let help: String
+    let active: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            LexiTooltipController.shared.hide(ownerID: nil)
+            action()
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(active ? palette.brand : palette.textSecondary)
+                .frame(width: 30, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(active ? palette.workspaceSelection : (hovering ? palette.hoverFill : Color.clear))
+                )
+                .animation(LexiMotion.easeOutMicro, value: hovering)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .lexiTooltip(help, edge: .bottom)
     }
 }

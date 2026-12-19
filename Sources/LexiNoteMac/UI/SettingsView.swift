@@ -207,11 +207,11 @@ struct SettingsView: View {
 
     private func keywords(for section: SettingsSection) -> String {
         switch section {
-        case .about: return "版本 语言 帮助 目录 文档 2.0.2"
+        case .about: return "版本 语言 帮助 目录 文档 2.1.0"
         case .appearance: return "明暗 主题 配色 鸢尾紫 玫瑰粉 CSS 字体 行高 字号 缩放"
         case .interface: return "标签页 标题栏 功能区 缩放 比例 ribbon zoom"
         case .editor: return "打开 视图 编辑 阅读 源码 实时 标题 行宽 简洁 学习 专业"
-        case .data: return "保存 位置 目录 备份 导出 导入 markdown json 索引"
+        case .data: return "保存 位置 目录 备份 导出 导入 markdown json 索引 webdav 同步 加密 e2ee"
         case .plugins: return "plugin zip obsidian lexinote harness ai 权限 模型 密钥"
         case .shortcuts: return "hotkey 键位 录制 冲突 命令"
         }
@@ -235,7 +235,7 @@ private struct AboutSettingsView: View {
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(palette.textPrimary)
                     Spacer()
-                    Text("2.0.2")
+                    Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0")
                         .font(.system(size: 13))
                         .foregroundStyle(palette.textSecondary)
                 }
@@ -1209,11 +1209,192 @@ private struct DataSettingsView: View {
                 }
             }
 
+            SettingsGroupHeader(text: "WebDAV 跨端同步与端到端加密（E2EE）")
+
+            SettingsGroupCard {
+                WebDavSyncSettingsBlock(model: model, service: model.webDavSync)
+            }
+
             SettingsGroupHeader(text: "版本历史与自动清理")
 
             SettingsGroupCard {
                 HistoryRetentionSettingsBlock(model: model, settings: settings)
             }
+        }
+    }
+}
+
+private struct WebDavSyncSettingsBlock: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var service: WebDavSyncService
+    @Environment(\.lexiPalette) private var palette
+
+    @State private var urlText: String = ""
+    @State private var usernameText: String = ""
+    @State private var passwordText: String = ""
+    @State private var e2eeEnabled: Bool = false
+    @State private var passphraseText: String = ""
+    @State private var statusText: String = ""
+    @State private var busy: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("支持坚果云、Nextcloud、群晖等标准 WebDAV 服务，与鸿蒙版知萤使用同一三方合并与 PBKDF2 + AES-256-GCM 加密协议。冲突将直接进入可视化冲突解决面板。")
+                .font(.system(size: 12))
+                .foregroundStyle(palette.textSecondary)
+
+            TextField("WebDAV 目录地址（如 https://dav.jianguoyun.com/dav/LexiNote/）", text: $urlText)
+                .textFieldStyle(.roundedBorder)
+
+            HStack(spacing: 8) {
+                TextField("用户名", text: $usernameText)
+                    .textFieldStyle(.roundedBorder)
+                SecureField(service.hasPassword ? "已存应用密码（留空保持）" : "应用密码", text: $passwordText)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            Toggle(isOn: $e2eeEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("端到端加密（PBKDF2 + AES-256-GCM）")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    Text("开启后清单与正文均在上传前本机加密，服务器不可见")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.textSecondary)
+                }
+            }
+            .toggleStyle(.switch)
+
+            if e2eeEnabled {
+                SecureField(service.hasPassphrase ? "已存加密口令（留空保持不变）" : "输入端到端加密口令（双端须一致）", text: $passphraseText)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    saveOnly()
+                } label: {
+                    Text("保存配置")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.workspacePage))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+
+                Button {
+                    testConnection()
+                } label: {
+                    Text("测试连接")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.brand)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.brandSoft))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button {
+                    syncNow()
+                } label: {
+                    Text(busy || service.isSyncing ? "同步中…" : "立即同步")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.inverseText)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.brand))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || service.isSyncing || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if !statusText.isEmpty {
+                Text(statusText)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.workspacePage))
+            }
+        }
+        .onAppear {
+            urlText = service.config.url
+            usernameText = service.config.username
+            e2eeEnabled = service.config.e2eeEnabled
+            if statusText.isEmpty && !service.config.lastStatus.isEmpty {
+                statusText = service.config.lastStatus
+            }
+        }
+    }
+
+    private func saveOnly() {
+        do {
+            try service.saveConfig(
+                url: urlText,
+                username: usernameText,
+                password: passwordText.isEmpty ? nil : passwordText,
+                e2eeEnabled: e2eeEnabled,
+                passphrase: passphraseText.isEmpty ? nil : passphraseText,
+                enabled: true
+            )
+            urlText = service.config.url
+            passwordText = ""
+            passphraseText = ""
+            statusText = "已加密保存 WebDAV 同步配置（凭据已存入 AES-256-GCM 密库）"
+        } catch {
+            statusText = error.localizedDescription
+        }
+    }
+
+    private func testConnection() {
+        busy = true
+        statusText = "正在测试 WebDAV 连接…"
+        let pwd = passwordText.isEmpty ? nil : passwordText
+        Task {
+            let res = await service.testConnection(url: urlText, username: usernameText, passwordOverride: pwd)
+            statusText = res.message
+            busy = false
+        }
+    }
+
+    private func syncNow() {
+        busy = true
+        statusText = e2eeEnabled ? "正在执行端到端加密同步…" : "正在同步知识库…"
+        let pwd = passwordText.isEmpty ? nil : passwordText
+        let pass = passphraseText.isEmpty ? nil : passphraseText
+        Task {
+            do {
+                try service.saveConfig(
+                    url: urlText,
+                    username: usernameText,
+                    password: pwd,
+                    e2eeEnabled: e2eeEnabled,
+                    passphrase: pass,
+                    enabled: true
+                )
+                let report = await service.syncVault(
+                    library: model.library,
+                    vaultID: model.activeVaultID,
+                    passwordOverride: pwd,
+                    passphraseOverride: pass
+                )
+                passwordText = ""
+                passphraseText = ""
+                statusText = report.message
+                if let firstConflict = report.conflictNoteIDs.first {
+                    model.openNote(firstConflict)
+                    model.showToast("发现 \(report.conflictNoteIDs.count) 处 WebDAV 冲突，请在冲突栏处理", symbol: "exclamationmark.triangle")
+                } else if report.ok {
+                    model.showToast(report.message, symbol: "arrow.triangle.2.circlepath")
+                }
+            } catch {
+                statusText = error.localizedDescription
+            }
+            busy = false
         }
     }
 }

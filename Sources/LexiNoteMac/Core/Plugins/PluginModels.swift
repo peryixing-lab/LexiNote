@@ -6,7 +6,7 @@ enum PluginProtocol {
 }
 
 enum PluginLimits {
-    static let maxRpcBytes = 1_048_576
+    static let maxRpcBytes = 6 * 1024 * 1024
     static let maxFileBytes = 5_242_880
     static let maxZipTotalBytes = 32 * 1024 * 1024
     static let maxZipFiles = 250
@@ -160,6 +160,7 @@ enum PluginCapability: String, CaseIterable, Codable, Identifiable {
         if method == "plugin.ping" || method == "events.on" || method == "events.off" { return "" }
         if method == "vault.listMarkdown" || method == "vault.getByPath" ||
             method == "vault.getById" || method == "vault.readText" ||
+            method == "vault.semanticSearch" ||
             method == "mindmap.list" || method == "mindmap.get" ||
             method == "canvas.list" || method == "canvas.get" {
             return vaultRead.rawValue
@@ -195,6 +196,7 @@ enum PluginCapability: String, CaseIterable, Codable, Identifiable {
         if name.hasPrefix("workspace.") { return workspaceViews.rawValue }
         if name.hasPrefix("editor.") { return editorRead.rawValue }
         if name.hasPrefix("metadata.") { return notesMetadataRead.rawValue }
+        if name.hasPrefix("ai.") { return aiInference.rawValue }
         return ""
     }
 }

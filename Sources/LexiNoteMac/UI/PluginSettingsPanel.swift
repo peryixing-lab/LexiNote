@@ -61,6 +61,8 @@ struct PluginSettingsPanel: View {
             }
             .padding(.vertical, 2)
 
+            runtimeDiagnosticsCard
+
             if !statusMessage.isEmpty {
                 Text(statusMessage)
                     .font(.system(size: 11.5))
@@ -112,6 +114,65 @@ struct PluginSettingsPanel: View {
             }
             .padding(.top, 4)
         }
+    }
+
+    // MARK: - Runtime Diagnostics Card
+
+    private var runtimeDiagnosticsCard: some View {
+        let runningCount = plugins.records.filter { $0.state == .running }.count
+        let harness = plugins.records.first { $0.id == "lexinote.harness" || $0.id == "lexinote-harness" }
+        let harnessBadge: String = {
+            guard let harness else { return "兼容 Harness 2.0" }
+            let stateText = harness.state == .running ? "运行中" : "已安装"
+            return "Harness v\(harness.manifest.version) · \(stateText)"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.brand)
+                Text("插件运行时诊断体检")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.textPrimary)
+                Spacer()
+                Text(harnessBadge)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.brandInk)
+                    .padding(.horizontal, 8)
+                    .frame(height: 20)
+                    .background(Capsule().fill(palette.brandSoft))
+            }
+            HStack(spacing: 12) {
+                diagnosticMetric(label: "协议 API", value: "v1.1 · 53 RPC")
+                diagnosticMetric(label: "密钥存储", value: "AES-256-GCM + Keychain")
+                diagnosticMetric(label: "AI 能力", value: "流式 / 视觉 / 思考深度")
+                diagnosticMetric(label: "活跃沙盒", value: "\(runningCount) / \(plugins.records.count)")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(palette.softSurface.opacity(palette.isDark ? 0.5 : 0.8))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(palette.workspaceLine.opacity(0.75), lineWidth: 0.75)
+        )
+    }
+
+    private func diagnosticMetric(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(palette.textSecondary)
+            Text(value)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.textPrimary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Plugin Card

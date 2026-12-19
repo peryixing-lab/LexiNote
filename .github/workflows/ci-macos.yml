@@ -1,0 +1,37 @@
+name: CI (macOS · Build & SelfTest)
+
+on:
+  push:
+    branches: [macOS]
+  pull_request:
+    branches: [macOS]
+
+jobs:
+  build-and-selftest:
+    runs-on: macos-15
+    steps:
+      - name: Checkout macOS
+        uses: actions/checkout@v4
+
+      - name: Checkout Harness from main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: harness-source
+          sparse-checkout: plugins/harness
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build plugin fixture
+        working-directory: harness-source/plugins/harness
+        run: |
+          npm ci
+          npm run build
+          echo "LEXINOTE_HARNESS_ZIP=$PWD/dist/harness-lexinote-harness.zip" >> "$GITHUB_ENV"
+
+      - name: Build Apple Silicon .app and run full SelfTest
+        env:
+          LEXINOTE_DISABLE_KEYCHAIN: "1"
+        run: ./scripts/selftest.sh

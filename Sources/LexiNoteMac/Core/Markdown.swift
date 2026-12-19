@@ -14,6 +14,7 @@ indirect enum MDInline: Hashable {
     case wiki(target: String, anchor: String?, label: String)
     case math(String)
     case tag(String)
+    case footnoteRef(String)
     case lineBreak
 }
 
@@ -71,6 +72,8 @@ struct MDBlock: Identifiable, Hashable {
         case table(headers: [String], rows: [[String]])
         case math(String)
         case image(alt: String, source: String)
+        case embed(target: String, anchor: String?, alias: String)
+        case footnoteDef(id: String, content: [MDInline])
         case divider
     }
     let id: String
@@ -172,6 +175,7 @@ enum MarkdownParser {
             case .wiki(_, _, let label): return label
             case .math(let value): return value
             case .tag(let value): return "#\(value)"
+            case .footnoteRef(let id): return "[\(id)]"
             case .lineBreak: return " "
             }
         }.joined()
@@ -251,8 +255,35 @@ enum MarkdownParser {
             return ([headers.joined(separator: " ")] + rows.map { $0.joined(separator: " ") }).joined(separator: "\n")
         case .math(let value): return value
         case .image(let alt, _): return alt
+        case .embed(let target, let anchor, let alias):
+            return alias.isEmpty ? (anchor.map { "\(target)#\($0)" } ?? target) : alias
+        case .footnoteDef(let id, let content):
+            return "[^\(id)]: \(inlinePlain(content))"
         case .divider: return ""
         }
+    }
+
+    /// Resolves `![[note]]` / `![[note#heading]]` transclusion with cycle protection (max depth 3).
+    static func resolveTransclusion(
+        target: String,
+        anchor: String?,
+        in notes: [Note],
+        visitedIDs: Set<String> = [],
+        depth: Int = 0
+    ) -> String {
+        guard depth <= 3 else { return "（嵌入层级过深，已停止展开）" }
+        let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return "（无效的嵌入目标）" }
+        let matched = notes.first { note in
+            !note.isTrashed && (note.id == clean || note.displayTitle.caseInsensitiveCompare(clean) == .orderedSame || note.title.caseInsensitiveCompare(clean) == .orderedSame)
+        }
+        guard let matched else { return "未找到可嵌入的笔记：\(clean)" }
+        if visitedIDs.contains(matched.id) {
+            return "检测到循环嵌入（[[\(matched.displayTitle)]]），已跳过。"
+        }
+        let section = embeddedSection(matched.content, anchor: anchor)
+        let trimmed = section.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "（目标笔记暂无正文）" : String(trimmed.prefix(1200))
     }
 
     static func headingMatch(_ line: String) -> (level: Int, text: String)? {
@@ -324,6 +355,16 @@ private struct BlockParser {
                 blocks.append(make(.image(alt: image.alt, source: image.source)))
                 continue
             }
+            if let embed = embedMatch(line) {
+                index += 1
+                blocks.append(make(.embed(target: embed.target, anchor: embed.anchor, alias: embed.alias)))
+                continue
+            }
+            if let fn = footnoteDefMatch(line) {
+                index += 1
+                blocks.append(make(.footnoteDef(id: fn.id, content: MarkdownParser.parseInline(fn.body))))
+                continue
+            }
             blocks.append(parseParagraph())
         }
         return blocks
@@ -334,6 +375,36 @@ private struct BlockParser {
         let startLine = blockStart + lineOffset
         let lastLine = max(blockStart, index - 1) + lineOffset
         return MDBlock(id: "b-\(startLine)-\(counter)", kind: kind, line: startLine, endLine: lastLine)
+    }
+
+    private func embedMatch(_ line: String) -> (target: String, anchor: String?, alias: String)? {
+        guard line.hasPrefix("![["), line.hasSuffix("]]"), line.count > 5 else { return nil }
+        let inner = String(line.dropFirst(3).dropLast(2))
+        guard !inner.contains("["), !inner.contains("]") else { return nil }
+        let parts = inner.components(separatedBy: "|")
+        var rawTarget = (parts.first ?? inner).trimmingCharacters(in: .whitespaces)
+        let alias = parts.count > 1 ? parts.dropFirst().joined(separator: "|").trimmingCharacters(in: .whitespaces) : ""
+        let lower = rawTarget.lowercased()
+        let imageExts = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".avif"]
+        if imageExts.contains(where: { lower.hasSuffix($0) }) { return nil }
+        var anchor: String? = nil
+        if let hash = rawTarget.firstIndex(of: "#") {
+            anchor = String(rawTarget[rawTarget.index(after: hash)...]).trimmingCharacters(in: .whitespaces)
+            rawTarget = String(rawTarget[..<hash]).trimmingCharacters(in: .whitespaces)
+        }
+        guard !rawTarget.isEmpty else { return nil }
+        return (rawTarget, anchor, alias)
+    }
+
+    private func footnoteDefMatch(_ line: String) -> (id: String, body: String)? {
+        guard line.hasPrefix("[^") else { return nil }
+        guard let closeRange = line.range(of: "]:") else { return nil }
+        let idStart = line.index(line.startIndex, offsetBy: 2)
+        let id = String(line[idStart..<closeRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        guard !id.isEmpty, id.count <= 32, id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) else { return nil }
+        let body = String(line[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        guard !body.isEmpty else { return nil }
+        return (id, body)
     }
 
     private func isDivider(_ line: String) -> Bool {
@@ -642,6 +713,9 @@ private struct InlineParser {
             if character == "[", peek(1) == "[" {
                 if consumeWiki() { continue }
             }
+            if character == "[", peek(1) == "^" {
+                if consumeFootnoteRef() { continue }
+            }
             if character == "[", peek(1) != "[" && peek(1) != "(" {
                 if consumeLink() { continue }
             }
@@ -706,6 +780,19 @@ private struct InlineParser {
         flush()
         output.append(.code(content.trimmingCharacters(in: CharacterSet(charactersIn: " "))))
         index = end + run
+        return true
+    }
+
+    private mutating func consumeFootnoteRef() -> Bool {
+        guard let end = find("]", from: index + 2) else { return false }
+        let id = String(characters[(index + 2)..<end])
+        guard !id.isEmpty, id.count <= 32,
+              id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) else { return false }
+        // Don't consume a footnote definition prefix `[^id]:`
+        if end + 1 < characters.count, characters[end + 1] == ":" { return false }
+        flush()
+        output.append(.footnoteRef(id))
+        index = end + 1
         return true
     }
 

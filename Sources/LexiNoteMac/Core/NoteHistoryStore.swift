@@ -183,6 +183,7 @@ struct NoteConflictInfo: Identifiable, Hashable {
     var theirsProperties: [NoteProperty]
     var theirsNotebook: String
     var detectedAt: Date
+    var externalRevision: String? = nil
 
     var id: String { noteID }
 }

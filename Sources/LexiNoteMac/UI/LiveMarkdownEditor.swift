@@ -1817,7 +1817,50 @@ struct LiveMarkdownEditorView: View {
             }
         }()
 
-        content
+        let slashQuery = SlashCommandCatalog.detectSlashQuery(session.activeSourceText)
+        let slashItems = slashQuery.map { SlashCommandCatalog.candidates(for: $0) } ?? []
+
+        VStack(alignment: .leading, spacing: 8) {
+            content
+            if !slashItems.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("斜杠快捷插入（点击插入块）")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.horizontal, 6)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 138), spacing: 6)], spacing: 6) {
+                        ForEach(slashItems) { item in
+                            Button {
+                                session.updateActiveBlockText(item.insertion, onContentChange: onContentChange)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: item.symbol)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.brand)
+                                        .frame(width: 16)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(item.title)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(palette.textPrimary)
+                                            .lineLimit(1)
+                                        Text(item.command)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(palette.textSecondary)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.surface))
+                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(palette.workspaceLine, lineWidth: 0.75))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(

@@ -8,6 +8,9 @@ struct GraphWorkspaceView: View {
 
     @State private var filter = ""
     @State private var unconnectedOnly = false
+    @State private var hopDepth = 0 // 0 = all, 1 = 1-hop ego, 2 = 2-hop ego
+    @State private var notebookFilter = ""
+    @State private var canvasSize: CGSize = CGSize(width: 960, height: 640)
     @State private var hovered: String?
     @State private var selected: String?
     @State private var zoom: CGFloat = 1
@@ -22,13 +25,20 @@ struct GraphWorkspaceView: View {
         graph.nodes.filter { $0.degree == 0 }.count
     }
 
+    private var availableNotebooks: [String] {
+        Array(Set(graph.nodes.map(\.notebook))).filter { !$0.isEmpty }.sorted()
+    }
+
     private var visibleIDs: Set<String> {
-        let trimmed = filter.trimmingCharacters(in: .whitespaces)
-        return Set(graph.nodes.filter { node in
-            if unconnectedOnly && node.degree != 0 { return false }
-            guard !trimmed.isEmpty else { return true }
-            return NoteSearch.rank(node.title, trimmed) >= 0 || node.notebook.localizedCaseInsensitiveContains(trimmed)
-        }.map(\.id))
+        GraphFilterEngine.visibleNodeIDs(
+            nodes: graph.nodes,
+            edges: graph.edges,
+            query: filter,
+            notebook: notebookFilter,
+            unconnectedOnly: unconnectedOnly,
+            focusID: selected,
+            maxHops: hopDepth
+        )
     }
 
     var body: some View {
@@ -41,6 +51,8 @@ struct GraphWorkspaceView: View {
                                     detail: "用 [[双向链接]] 把笔记串联起来，图谱会在这里生长。")
                 } else {
                     graphCanvas(size: geometry.size)
+                        .onAppear { canvasSize = geometry.size }
+                        .onChange(of: geometry.size) { _, newSize in canvasSize = newSize }
                 }
             }
             .background(palette.workspacePage)
@@ -94,6 +106,61 @@ struct GraphWorkspaceView: View {
                 .buttonStyle(.plain)
                 .help("只看尚无双链连接的孤立笔记")
             }
+            if selected != nil {
+                HStack(spacing: 2) {
+                    ForEach([(0, "全图"), (1, "1 跳"), (2, "2 跳")], id: \.0) { depth, label in
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) { hopDepth = depth }
+                        } label: {
+                            Text(label)
+                                .font(.system(size: 10.5, weight: hopDepth == depth ? .semibold : .regular))
+                                .foregroundStyle(hopDepth == depth ? palette.brandInk : palette.textSecondary)
+                                .padding(.horizontal, 8)
+                                .frame(height: 22)
+                                .background(
+                                    Capsule().fill(hopDepth == depth ? palette.brandSoft : Color.clear)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(Capsule().fill(palette.softSurface))
+                .overlay(Capsule().stroke(palette.workspaceLine.opacity(0.6), lineWidth: 0.75))
+                .help("围绕已选节点筛选 1 跳 / 2 跳局部关系子图")
+            }
+            if availableNotebooks.count > 1 {
+                Menu {
+                    Button {
+                        notebookFilter = ""
+                    } label: {
+                        Label("全部笔记本", systemImage: notebookFilter.isEmpty ? "checkmark" : "")
+                    }
+                    Divider()
+                    ForEach(availableNotebooks, id: \.self) { nb in
+                        Button {
+                            notebookFilter = nb
+                        } label: {
+                            Label(nb, systemImage: notebookFilter == nb ? "checkmark" : "")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 10))
+                        Text(notebookFilter.isEmpty ? "全部笔记本" : notebookFilter)
+                            .font(.system(size: 11, weight: notebookFilter.isEmpty ? .regular : .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(notebookFilter.isEmpty ? palette.textSecondary : palette.brandInk)
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .background(Capsule().fill(notebookFilter.isEmpty ? palette.softSurface : palette.brandSoft))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("按笔记本筛选图谱节点")
+            }
             Spacer()
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
@@ -127,6 +194,14 @@ struct GraphWorkspaceView: View {
                     zoom = 1
                     pan = .zero
                 }
+            }
+            LexiIconButton(symbol: "square.and.arrow.up", size: 12, frame: 28, help: "导出当前关系图谱为矢量 SVG…") {
+                let ids = visibleIDs
+                let layout = ForceGraphLayout.compute(nodes: graph.nodes, edges: graph.edges, size: canvasSize, seed: seed)
+                let positions = finalPositions(layout)
+                let exportNodes = graph.nodes.filter { ids.contains($0.id) }
+                let exportEdges = graph.edges.filter { ids.contains($0.source) && ids.contains($0.target) }
+                model.exportGraphSVG(nodes: exportNodes, edges: exportEdges, positions: positions, size: canvasSize)
             }
         }
         .padding(.horizontal, 20)
@@ -166,10 +241,14 @@ struct GraphWorkspaceView: View {
 
             ForEach(graph.nodes) { node in
                 if let position = positions[node.id] {
+                    let focusReachable: Set<String> = {
+                        guard let focused else { return [] }
+                        return GraphFilterEngine.egoNeighborhood(from: focused, edges: graph.edges, maxHops: max(1, hopDepth))
+                    }()
                     GraphNodeView(node: node,
                                   palette: palette,
                                   highlighted: focused == node.id,
-                                  dimmed: !visibleIDs.contains(node.id) || (focused != nil && !neighbors(of: focused).contains(node.id) && focused != node.id),
+                                  dimmed: !visibleIDs.contains(node.id) || (focused != nil && !focusReachable.contains(node.id) && focused != node.id),
                                   isSelected: selected == node.id,
                                   isUnconnected: node.degree == 0)
                         .position(position)
@@ -444,6 +523,62 @@ struct GraphWorkspaceView: View {
             .onEnded { _ in
                 dragStart[id] = nil
             }
+    }
+}
+
+enum GraphFilterEngine {
+    /// Undirected BFS ego neighborhood around `focusID` up to `maxHops` hops.
+    static func egoNeighborhood(from focusID: String, edges: [GraphEdge], maxHops: Int) -> Set<String> {
+        let trimmed = focusID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var visited: Set<String> = [trimmed]
+        guard maxHops > 0 else { return visited }
+
+        var adjacency: [String: [String]] = [:]
+        for edge in edges {
+            adjacency[edge.source, default: []].append(edge.target)
+            adjacency[edge.target, default: []].append(edge.source)
+        }
+
+        var frontier = [trimmed]
+        for _ in 0..<maxHops {
+            var nextFrontier: [String] = []
+            for current in frontier {
+                for neighbor in adjacency[current] ?? [] where !visited.contains(neighbor) {
+                    visited.insert(neighbor)
+                    nextFrontier.append(neighbor)
+                }
+            }
+            frontier = nextFrontier
+            if frontier.isEmpty { break }
+        }
+        return visited
+    }
+
+    /// Computes visible node IDs combining orphan filter, notebook filter, keyword search, and optional ego-hop depth.
+    static func visibleNodeIDs(
+        nodes: [GraphNode],
+        edges: [GraphEdge],
+        query: String,
+        notebook: String,
+        unconnectedOnly: Bool,
+        focusID: String?,
+        maxHops: Int
+    ) -> Set<String> {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nbTrimmed = notebook.trimmingCharacters(in: .whitespacesAndNewlines)
+        let egoSet: Set<String>? = {
+            guard maxHops > 0, let focusID, !focusID.isEmpty else { return nil }
+            return egoNeighborhood(from: focusID, edges: edges, maxHops: maxHops)
+        }()
+
+        return Set(nodes.filter { node in
+            if unconnectedOnly && node.degree != 0 { return false }
+            if !nbTrimmed.isEmpty && node.notebook != nbTrimmed { return false }
+            if let egoSet, !egoSet.contains(node.id) { return false }
+            guard !trimmed.isEmpty else { return true }
+            return NoteSearch.rank(node.title, trimmed) >= 0 || node.notebook.localizedCaseInsensitiveContains(trimmed)
+        }.map(\.id))
     }
 }
 

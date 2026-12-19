@@ -2,9 +2,231 @@ import Foundation
 
 /// Host-managed AI proxy for plugins. Keeps provider credentials in isolated host files
 /// and never returns API keys back to the JS sandbox.
+final class PluginAiStreamAccumulator {
+    private struct ToolSlot {
+        var index: Int
+        var id: String = ""
+        var name: String = ""
+        var arguments: String = ""
+    }
+
+    private let isAnthropic: Bool
+    private let streamId: String
+    private var model: String
+    private var text: String = ""
+    private var reasoning: String = ""
+    private var finishReason: String = "stop"
+    private var inputTokens: Int = 0
+    private var outputTokens: Int = 0
+    private var toolSlots: [Int: ToolSlot] = [:]
+    private var currentEvent: String = ""
+    private var sseEventCount: Int = 0
+    private var doneEmitted: Bool = false
+    private(set) var rawBuffer: String = ""
+
+    init(isAnthropic: Bool, model: String, streamId: String) {
+        self.isAnthropic = isAnthropic
+        self.model = model
+        self.streamId = streamId
+    }
+
+    var hasSseEvents: Bool { sseEventCount > 0 }
+
+    func feedLine(_ rawLine: String, onEvent: (String) -> Void) {
+        if rawBuffer.count < 262_144 {
+            rawBuffer.append(rawLine)
+            rawBuffer.append("\n")
+        }
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            currentEvent = ""
+            return
+        }
+        if trimmed.hasPrefix(":") {
+            return
+        }
+        if trimmed.hasPrefix("event:") {
+            currentEvent = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            return
+        }
+        guard trimmed.hasPrefix("data:") else { return }
+        let dataText = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        guard !dataText.isEmpty else { return }
+        sseEventCount += 1
+        if dataText == "[DONE]" {
+            if !doneEmitted {
+                doneEmitted = true
+                emit(kind: "done", fields: ["finishReason": finishReason], onEvent: onEvent)
+            }
+            return
+        }
+        guard let data = dataText.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        if isAnthropic {
+            applyAnthropic(parsed, onEvent: onEvent)
+        } else {
+            applyOpenAi(parsed, onEvent: onEvent)
+        }
+    }
+
+    func finish(onEvent: (String) -> Void) -> [String: Any] {
+        let sortedCalls: [[String: Any]] = toolSlots.keys.sorted().compactMap { key in
+            guard let slot = toolSlots[key], !slot.name.isEmpty else { return nil }
+            return [
+                "id": slot.id.isEmpty ? "call_\(key)" : slot.id,
+                "name": slot.name,
+                "arguments": slot.arguments.isEmpty ? "{}" : slot.arguments
+            ]
+        }
+        if sseEventCount > 0 && !doneEmitted {
+            doneEmitted = true
+            emit(kind: "done", fields: ["finishReason": finishReason], onEvent: onEvent)
+        }
+        return [
+            "text": text,
+            "reasoning": reasoning,
+            "toolCalls": sortedCalls,
+            "finishReason": finishReason,
+            "model": model,
+            "usage": [
+                "inputTokens": inputTokens,
+                "outputTokens": outputTokens
+            ]
+        ]
+    }
+
+    private func emit(kind: String, fields: [String: Any], onEvent: (String) -> Void) {
+        var payload = fields
+        payload["streamId"] = streamId
+        payload["kind"] = kind
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let json = String(data: data, encoding: .utf8) {
+            onEvent(json)
+        }
+    }
+
+    private func applyOpenAi(_ parsed: [String: Any], onEvent: (String) -> Void) {
+        if let m = parsed["model"] as? String, !m.isEmpty {
+            model = m
+        }
+        if let usage = parsed["usage"] as? [String: Any] {
+            if let prompt = usage["prompt_tokens"] as? Int { inputTokens = prompt }
+            if let completion = usage["completion_tokens"] as? Int { outputTokens = completion }
+            emit(kind: "usage", fields: ["usage": ["inputTokens": inputTokens, "outputTokens": outputTokens]], onEvent: onEvent)
+        }
+        guard let choices = parsed["choices"] as? [[String: Any]], let first = choices.first else { return }
+        if let delta = first["delta"] as? [String: Any] {
+            if let r = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String), !r.isEmpty {
+                reasoning += r
+                emit(kind: "reasoning", fields: ["reasoning": r], onEvent: onEvent)
+            }
+            if let c = delta["content"] as? String, !c.isEmpty {
+                text += c
+                emit(kind: "text", fields: ["text": c], onEvent: onEvent)
+            }
+            if let rawCalls = delta["tool_calls"] as? [[String: Any]] {
+                for (offset, item) in rawCalls.enumerated() {
+                    let idx = (item["index"] as? Int) ?? offset
+                    var slot = toolSlots[idx] ?? ToolSlot(index: idx)
+                    if let id = item["id"] as? String, !id.isEmpty { slot.id = id }
+                    var argDelta = ""
+                    if let fn = item["function"] as? [String: Any] {
+                        if let name = fn["name"] as? String, !name.isEmpty { slot.name = name }
+                        if let args = fn["arguments"] as? String, !args.isEmpty {
+                            argDelta = args
+                            slot.arguments += args
+                        }
+                    }
+                    toolSlots[idx] = slot
+                    emit(kind: "tool_call", fields: [
+                        "toolCall": [
+                            "index": slot.index,
+                            "id": slot.id,
+                            "name": slot.name,
+                            "argumentsDelta": argDelta
+                        ]
+                    ], onEvent: onEvent)
+                }
+            }
+        }
+        if let finish = first["finish_reason"] as? String, !finish.isEmpty {
+            finishReason = finish == "length" ? "max-tokens" : finish
+        }
+    }
+
+    private func applyAnthropic(_ parsed: [String: Any], onEvent: (String) -> Void) {
+        let kind = (parsed["type"] as? String) ?? currentEvent
+        switch kind {
+        case "message_start":
+            if let msg = parsed["message"] as? [String: Any] {
+                if let m = msg["model"] as? String, !m.isEmpty { model = m }
+                if let usage = msg["usage"] as? [String: Any], let inp = usage["input_tokens"] as? Int {
+                    inputTokens = inp
+                }
+            }
+        case "content_block_start":
+            let idx = (parsed["index"] as? Int) ?? 0
+            if let block = parsed["content_block"] as? [String: Any],
+               (block["type"] as? String) == "tool_use" {
+                let slot = ToolSlot(
+                    index: idx,
+                    id: (block["id"] as? String) ?? "toolu_\(idx)",
+                    name: (block["name"] as? String) ?? "",
+                    arguments: ""
+                )
+                toolSlots[idx] = slot
+                emit(kind: "tool_call", fields: [
+                    "toolCall": ["index": idx, "id": slot.id, "name": slot.name, "argumentsDelta": ""]
+                ], onEvent: onEvent)
+            }
+        case "content_block_delta":
+            let idx = (parsed["index"] as? Int) ?? 0
+            guard let delta = parsed["delta"] as? [String: Any] else { return }
+            let dType = (delta["type"] as? String) ?? ""
+            if dType == "text_delta", let piece = delta["text"] as? String, !piece.isEmpty {
+                text += piece
+                emit(kind: "text", fields: ["text": piece], onEvent: onEvent)
+            } else if dType == "thinking_delta", let piece = delta["thinking"] as? String, !piece.isEmpty {
+                reasoning += piece
+                emit(kind: "reasoning", fields: ["reasoning": piece], onEvent: onEvent)
+            } else if dType == "input_json_delta", let piece = delta["partial_json"] as? String, !piece.isEmpty {
+                var slot = toolSlots[idx] ?? ToolSlot(index: idx)
+                slot.arguments += piece
+                toolSlots[idx] = slot
+                emit(kind: "tool_call", fields: [
+                    "toolCall": ["index": idx, "id": slot.id, "name": slot.name, "argumentsDelta": piece]
+                ], onEvent: onEvent)
+            }
+        case "message_delta":
+            if let delta = parsed["delta"] as? [String: Any], let stop = delta["stop_reason"] as? String {
+                finishReason = stop == "tool_use" ? "tool_calls" : (stop == "max_tokens" ? "max-tokens" : stop)
+            }
+            if let usage = parsed["usage"] as? [String: Any], let out = usage["output_tokens"] as? Int {
+                outputTokens = out
+                emit(kind: "usage", fields: ["usage": ["inputTokens": inputTokens, "outputTokens": outputTokens]], onEvent: onEvent)
+            }
+        case "message_stop":
+            if !doneEmitted {
+                doneEmitted = true
+                emit(kind: "done", fields: ["finishReason": finishReason], onEvent: onEvent)
+            }
+        case "error":
+            let errObj = parsed["error"] as? [String: Any]
+            let msg = (errObj?["message"] as? String) ?? "模型流式响应异常"
+            emit(kind: "error", fields: ["error": msg], onEvent: onEvent)
+        default:
+            break
+        }
+    }
+}
+
 final class PluginAiService {
     private let storage: PluginStorage
     private var balanceCache: [String: (timestamp: Date, payload: [String: Any])] = [:]
+    private let streamLock = NSLock()
+    private var activeStreams: [String: Task<[String: Any], Error>] = [:]
     /// Optional environment override map (used in self-tests to exercise `env` credential fallback without mutating process env).
     var envOverrides: [String: String] = [:]
 
@@ -474,20 +696,207 @@ final class PluginAiService {
             ? max(256, min(32_768, requestedMaxTokens!))
             : profile.maxTokens
         let tools = params["tools"] as? [[String: Any]]
+        let rawEffort = (params["reasoningEffort"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let reasoningEffort = ["off", "low", "medium", "high"].contains(rawEffort) ? rawEffort : nil
 
         if isAnthropic(profile) {
             return try await sendAnthropicChat(
                 profile: profile, secret: secret, model: model,
                 system: systemPrompt, messages: messages,
-                tools: tools, maxTokens: maxTokens, temperature: temperature
+                tools: tools, maxTokens: maxTokens, temperature: temperature,
+                reasoningEffort: reasoningEffort
             )
         } else {
             return try await sendOpenAiChat(
                 profile: profile, secret: secret, model: model,
                 system: systemPrompt, messages: messages,
-                tools: tools, maxTokens: maxTokens, temperature: temperature
+                tools: tools, maxTokens: maxTokens, temperature: temperature,
+                reasoningEffort: reasoningEffort
             )
         }
+    }
+
+    // MARK: - Streaming Inference (`ai.chatStream` / `ai.cancel`)
+
+    private func registerActiveStream(key: String, task: Task<[String: Any], Error>) {
+        streamLock.withLock {
+            activeStreams[key] = task
+        }
+    }
+
+    private func removeActiveStream(key: String) {
+        streamLock.withLock {
+            _ = activeStreams.removeValue(forKey: key)
+        }
+    }
+
+    func cancelStream(pluginId: String, streamId: String) -> Bool {
+        guard !pluginId.isEmpty, !streamId.isEmpty else { return false }
+        let key = "\(pluginId):\(streamId)"
+        let task = streamLock.withLock { activeStreams.removeValue(forKey: key) }
+        guard let task else { return false }
+        task.cancel()
+        return true
+    }
+
+    @discardableResult
+    func cancelAllStreams(pluginId: String) -> Int {
+        let prefix = "\(pluginId):"
+        let tasks: [Task<[String: Any], Error>] = streamLock.withLock {
+            let matchingKeys = activeStreams.keys.filter { $0.hasPrefix(prefix) }
+            var removed: [Task<[String: Any], Error>] = []
+            for k in matchingKeys {
+                if let t = activeStreams.removeValue(forKey: k) {
+                    removed.append(t)
+                }
+            }
+            return removed
+        }
+        for t in tasks { t.cancel() }
+        return tasks.count
+    }
+
+    func chatStream(
+        pluginId: String,
+        params: [String: Any],
+        onEvent: @escaping (String) -> Void
+    ) async throws -> [String: Any] {
+        let binding = loadBinding(pluginId: pluginId)
+        guard let profile = activeProfile(binding: binding) else {
+            throw PluginHostError(PluginErrorCode.missingCredential, "尚未配置 AI 服务商，请先在插件设置中添加模型与密钥")
+        }
+        let cred = try resolveCredential(pluginId: pluginId, profile: profile)
+        let secret = cred.secret
+        if needsApiKey(baseUrl: profile.baseUrl) && secret.isEmpty {
+            throw PluginHostError(PluginErrorCode.missingCredential, "当前 AI 服务商缺少 API Key")
+        }
+
+        let messages = (params["messages"] as? [[String: Any]]) ?? []
+        guard !messages.isEmpty else {
+            throw PluginHostError(PluginErrorCode.invalidArgument, "ai.chatStream 需要至少一条消息")
+        }
+        let rawStreamId = (params["streamId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let streamId = rawStreamId.isEmpty ? "s_\(UUID().uuidString.prefix(8))" : rawStreamId
+        let systemPrompt = params["system"] as? String
+        let modelOverride = (params["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (modelOverride?.isEmpty == false) ? modelOverride! : profile.model
+        let requestedTemp = extractDouble(params["temperature"])
+        let temperature = (requestedTemp != nil && requestedTemp!.isFinite && requestedTemp! >= 0)
+            ? max(0.0, min(2.0, requestedTemp!))
+            : profile.temperature
+        let requestedMaxTokens = extractInt(params["maxTokens"])
+        let maxTokens = (requestedMaxTokens ?? 0) > 0
+            ? max(256, min(32_768, requestedMaxTokens!))
+            : profile.maxTokens
+        let tools = params["tools"] as? [[String: Any]]
+        let rawEffort = (params["reasoningEffort"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let reasoningEffort = ["off", "low", "medium", "high"].contains(rawEffort) ? rawEffort : nil
+        let anthropic = isAnthropic(profile)
+
+        let urlString: String
+        let body: [String: Any]
+        if anthropic {
+            let trimmed = profile.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            urlString = trimmed.hasSuffix("/v1/messages") ? trimmed : (trimmed.hasSuffix("/v1") ? "\(trimmed)/messages" : "\(trimmed)/v1/messages")
+            body = Self.anthropicChatBody(
+                model: model, system: systemPrompt, messages: messages,
+                tools: tools, maxTokens: maxTokens, temperature: temperature,
+                stream: true, reasoningEffort: reasoningEffort
+            )
+        } else {
+            urlString = openAiEndpoint(profile.baseUrl)
+            body = Self.openAiChatBody(
+                model: model, system: systemPrompt, messages: messages,
+                tools: tools, maxTokens: maxTokens, temperature: temperature,
+                compat: profile.compat, stream: true,
+                reasoningEffort: reasoningEffort, baseUrl: profile.baseUrl
+            )
+        }
+        guard let url = URL(string: urlString) else {
+            throw PluginHostError(PluginErrorCode.invalidArgument, "无效的推理 URL")
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: 120)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
+        if anthropic {
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            if !secret.isEmpty { request.setValue(secret, forHTTPHeaderField: "x-api-key") }
+        } else if !secret.isEmpty {
+            request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let streamKey = "\(pluginId):\(streamId)"
+        let task = Task<[String: Any], Error> {
+            let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+            do {
+                (bytes, response) = try await Self.noRedirectSession.bytes(for: request)
+            } catch is CancellationError {
+                throw PluginHostError(PluginErrorCode.cancelled, "已停止生成")
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw PluginHostError(PluginErrorCode.cancelled, "已停止生成")
+            } catch let urlError as URLError where urlError.code == .timedOut {
+                throw PluginHostError(PluginErrorCode.timeout, "模型请求超时")
+            } catch {
+                throw PluginHostError(PluginErrorCode.modelUnavailable, Self.redactSecrets("流式访问模型服务失败：\(error.localizedDescription)", knownSecret: secret))
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw PluginHostError(PluginErrorCode.io, "非 HTTP 响应")
+            }
+
+            let accumulator = PluginAiStreamAccumulator(isAnthropic: anthropic, model: model, streamId: streamId)
+            do {
+                for try await line in bytes.lines {
+                    if Task.isCancelled {
+                        throw PluginHostError(PluginErrorCode.cancelled, "已停止生成")
+                    }
+                    accumulator.feedLine(line, onEvent: onEvent)
+                }
+            } catch is CancellationError {
+                throw PluginHostError(PluginErrorCode.cancelled, "已停止生成")
+            } catch let err as PluginHostError {
+                throw err
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw PluginHostError(PluginErrorCode.cancelled, "已停止生成")
+            } catch {
+                throw PluginHostError(PluginErrorCode.modelUnavailable, Self.redactSecrets("读取模型流失败：\(error.localizedDescription)", knownSecret: secret))
+            }
+
+            if !(200..<300).contains(http.statusCode) {
+                let errData = Data(accumulator.rawBuffer.utf8)
+                throw self.mapHttpError(status: http.statusCode, data: errData)
+            }
+
+            // Tolerate gateways that ignore `stream: true` and return plain JSON.
+            if !accumulator.hasSseEvents,
+               let rawData = accumulator.rawBuffer.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
+                let parsed = anthropic
+                    ? Self.parseAnthropicReply(json: json, fallbackModel: model)
+                    : Self.parseOpenAiReply(json: json, fallbackModel: model)
+                if let r = parsed["reasoning"] as? String, !r.isEmpty,
+                   let ev = try? JSONSerialization.data(withJSONObject: ["streamId": streamId, "kind": "reasoning", "reasoning": r]),
+                   let str = String(data: ev, encoding: .utf8) {
+                    onEvent(str)
+                }
+                if let t = parsed["text"] as? String, !t.isEmpty,
+                   let ev = try? JSONSerialization.data(withJSONObject: ["streamId": streamId, "kind": "text", "text": t]),
+                   let str = String(data: ev, encoding: .utf8) {
+                    onEvent(str)
+                }
+                return parsed
+            }
+            return accumulator.finish(onEvent: onEvent)
+        }
+
+        registerActiveStream(key: streamKey, task: task)
+        defer {
+            removeActiveStream(key: streamKey)
+        }
+        return try await task.value
     }
 
     func listModels(pluginId: String) async throws -> [String: Any] {
@@ -552,7 +961,8 @@ final class PluginAiService {
         messages: [[String: Any]],
         tools: [[String: Any]]?,
         maxTokens: Int,
-        temperature: Double
+        temperature: Double,
+        reasoningEffort: String? = nil
     ) async throws -> [String: Any] {
         let urlString = openAiEndpoint(profile.baseUrl)
         guard let url = URL(string: urlString) else {
@@ -566,7 +976,9 @@ final class PluginAiService {
             tools: tools,
             maxTokens: maxTokens,
             temperature: temperature,
-            compat: profile.compat
+            compat: profile.compat,
+            reasoningEffort: reasoningEffort,
+            baseUrl: profile.baseUrl
         )
 
         var request = URLRequest(url: url, timeoutInterval: 90)
@@ -582,7 +994,10 @@ final class PluginAiService {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw mapHttpError(status: http.statusCode, data: data)
         }
+        return Self.parseOpenAiReply(json: json, fallbackModel: model)
+    }
 
+    static func parseOpenAiReply(json: [String: Any], fallbackModel: String) -> [String: Any] {
         let choices = (json["choices"] as? [[String: Any]]) ?? []
         let first = choices.first ?? [:]
         let message = (first["message"] as? [String: Any]) ?? [:]
@@ -606,7 +1021,7 @@ final class PluginAiService {
             "reasoning": reasoning,
             "toolCalls": parsedTools,
             "finishReason": finishReason,
-            "model": (json["model"] as? String) ?? model,
+            "model": (json["model"] as? String) ?? fallbackModel,
             "usage": [
                 "inputTokens": (usage["prompt_tokens"] as? Int) ?? 0,
                 "outputTokens": (usage["completion_tokens"] as? Int) ?? 0
@@ -622,7 +1037,8 @@ final class PluginAiService {
         messages: [[String: Any]],
         tools: [[String: Any]]?,
         maxTokens: Int,
-        temperature: Double
+        temperature: Double,
+        reasoningEffort: String? = nil
     ) async throws -> [String: Any] {
         let trimmed = profile.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let urlString = trimmed.hasSuffix("/v1/messages") ? trimmed : (trimmed.hasSuffix("/v1") ? "\(trimmed)/messages" : "\(trimmed)/v1/messages")
@@ -636,7 +1052,8 @@ final class PluginAiService {
             messages: messages,
             tools: tools,
             maxTokens: maxTokens,
-            temperature: temperature
+            temperature: temperature,
+            reasoningEffort: reasoningEffort
         )
 
         var request = URLRequest(url: url, timeoutInterval: 90)
@@ -653,14 +1070,20 @@ final class PluginAiService {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw mapHttpError(status: http.statusCode, data: data)
         }
+        return Self.parseAnthropicReply(json: json, fallbackModel: model)
+    }
 
+    static func parseAnthropicReply(json: [String: Any], fallbackModel: String) -> [String: Any] {
         var textParts: [String] = []
+        var thinkingParts: [String] = []
         var parsedTools: [[String: Any]] = []
         if let blocks = json["content"] as? [[String: Any]] {
             for block in blocks {
                 let kind = block["type"] as? String ?? ""
                 if kind == "text", let t = block["text"] as? String {
                     textParts.append(t)
+                } else if kind == "thinking", let thought = block["thinking"] as? String {
+                    thinkingParts.append(thought)
                 } else if kind == "tool_use" {
                     let inputData = (try? JSONSerialization.data(withJSONObject: block["input"] ?? [:])) ?? Data()
                     parsedTools.append([
@@ -671,13 +1094,15 @@ final class PluginAiService {
                 }
             }
         }
+        let stop = (json["stop_reason"] as? String) ?? "stop"
+        let mappedStop = stop == "tool_use" ? "tool_calls" : (stop == "max_tokens" ? "max-tokens" : stop)
         let usage = (json["usage"] as? [String: Any]) ?? [:]
         return [
             "text": textParts.joined(),
-            "reasoning": "",
+            "reasoning": thinkingParts.joined(separator: "\n"),
             "toolCalls": parsedTools,
-            "finishReason": (json["stop_reason"] as? String) ?? "stop",
-            "model": (json["model"] as? String) ?? model,
+            "finishReason": mappedStop,
+            "model": (json["model"] as? String) ?? fallbackModel,
             "usage": [
                 "inputTokens": (usage["input_tokens"] as? Int) ?? 0,
                 "outputTokens": (usage["output_tokens"] as? Int) ?? 0
@@ -756,7 +1181,49 @@ final class PluginAiService {
         return converted
     }
 
-    /// Converts Harness plugin messages (`assistant.toolCalls`, `tool.toolCallId`) into OpenAI Chat Completions wire messages.
+    private static func extractImages(from message: [String: Any]) -> [(mimeType: String, data: String)] {
+        guard let raw = message["images"] as? [[String: Any]], !raw.isEmpty else { return [] }
+        let allowed: Set<String> = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+        var out: [(mimeType: String, data: String)] = []
+        for item in raw.prefix(4) {
+            var mime = (item["mimeType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var data = (item["data"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if data.hasPrefix("data:"), let comma = data.firstIndex(of: ",") {
+                let headerStart = data.index(data.startIndex, offsetBy: 5)
+                let header = String(data[headerStart..<comma])
+                let inferred = (header.split(separator: ";").first.map(String.init) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if mime.isEmpty && !inferred.isEmpty { mime = inferred }
+                data = String(data[data.index(after: comma)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if mime == "image/jpg" { mime = "image/jpeg" }
+            guard allowed.contains(mime), !data.isEmpty, data.utf8.count <= 2_800_000 else { continue }
+            out.append((mime, data))
+        }
+        return out
+    }
+
+    private static func resolveThinkingFormat(baseUrl: String, model: String, compat: PluginAiCompatConfig?) -> String {
+        let configured = compat?.thinkingFormat?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !configured.isEmpty && configured != "auto" { return configured }
+        let url = baseUrl.lowercased()
+        let lowerModel = model.lowercased()
+        if url.contains("openrouter.ai") { return "openrouter" }
+        if url.contains("dashscope") || lowerModel.contains("qwen") { return "qwen" }
+        if url.contains("bigmodel.cn") || url.contains("z.ai") || lowerModel.hasPrefix("glm-") { return "zai" }
+        if url.contains("deepseek.com") || lowerModel.contains("deepseek") { return "deepseek" }
+        return "openai"
+    }
+
+    private static func effortBudgetTokens(_ effort: String) -> Int {
+        switch effort {
+        case "low": return 2048
+        case "high": return 16384
+        default: return 6144
+        }
+    }
+
+    /// Converts Harness plugin messages (`assistant.toolCalls`, `tool.toolCallId`, `user.images`) into OpenAI Chat Completions wire messages.
     static func openAiMessages(
         _ messages: [[String: Any]],
         system: String? = nil,
@@ -784,10 +1251,28 @@ final class PluginAiService {
                     "tool_call_id": toolCallId,
                     "content": contentText.isEmpty ? "Done" : contentText
                 ])
+            } else if role == "user" {
+                let images = extractImages(from: msg)
+                if !images.isEmpty {
+                    var parts: [[String: Any]] = []
+                    if !contentText.isEmpty {
+                        parts.append(["type": "text", "text": contentText])
+                    }
+                    for img in images {
+                        parts.append([
+                            "type": "image_url",
+                            "image_url": ["url": "data:\(img.mimeType);base64,\(img.data)"]
+                        ])
+                    }
+                    result.append(["role": "user", "content": parts])
+                } else {
+                    let contentValue: Any = msg["content"] is String ? contentText : (msg["content"] ?? "")
+                    result.append(["role": "user", "content": contentValue])
+                }
             } else {
                 let contentValue: Any = msg["content"] is String ? contentText : (msg["content"] ?? "")
                 result.append([
-                    "role": role == "system" ? systemRole : "user",
+                    "role": systemRole,
                     "content": contentValue
                 ])
             }
@@ -802,7 +1287,10 @@ final class PluginAiService {
         tools: [[String: Any]]?,
         maxTokens: Int,
         temperature: Double,
-        compat: PluginAiCompatConfig? = nil
+        compat: PluginAiCompatConfig? = nil,
+        stream: Bool = false,
+        reasoningEffort: String? = nil,
+        baseUrl: String = ""
     ) -> [String: Any] {
         let maxTokensField = compat?.maxTokensField == "max_completion_tokens"
             ? "max_completion_tokens"
@@ -813,8 +1301,29 @@ final class PluginAiService {
             "messages": openAiMessages(messages, system: system, supportsDeveloperRole: supportsDev),
             maxTokensField: maxTokens,
             "temperature": temperature,
-            "stream": false
+            "stream": stream
         ]
+        if let rawEffort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           ["off", "low", "medium", "high"].contains(rawEffort) {
+            let fmt = resolveThinkingFormat(baseUrl: baseUrl, model: model, compat: compat)
+            switch fmt {
+            case "openrouter":
+                body["reasoning"] = rawEffort == "off" ? ["enabled": false] : ["effort": rawEffort]
+            case "qwen":
+                body["enable_thinking"] = (rawEffort != "off")
+                if rawEffort != "off" {
+                    body["thinking_budget"] = effortBudgetTokens(rawEffort)
+                }
+            case "deepseek", "zai":
+                body["thinking"] = ["type": rawEffort == "off" ? "disabled" : "enabled"]
+            case "chat-template":
+                body["chat_template_kwargs"] = ["enable_thinking": rawEffort != "off"]
+            default:
+                if rawEffort != "off" {
+                    body["reasoning_effort"] = rawEffort
+                }
+            }
+        }
         if let tools, !tools.isEmpty {
             let wireTools = openAiTools(tools)
             if !wireTools.isEmpty {
@@ -884,30 +1393,43 @@ final class PluginAiService {
                 }
                 continue
             }
-            let block: [String: Any]
+            var newBlocks: [[String: Any]] = []
             if role == "tool" {
                 let toolCallId = (msg["toolCallId"] as? String) ?? (msg["tool_call_id"] as? String) ?? ""
-                block = [
+                newBlocks.append([
                     "type": "tool_result",
                     "tool_use_id": toolCallId,
                     "content": contentText.isEmpty ? "OK" : contentText,
                     "is_error": (msg["isError"] as? Bool) ?? (msg["is_error"] as? Bool) ?? false
-                ]
+                ])
             } else {
-                block = ["type": "text", "text": contentText]
+                let images = extractImages(from: msg)
+                for img in images {
+                    newBlocks.append([
+                        "type": "image",
+                        "source": [
+                            "type": "base64",
+                            "media_type": img.mimeType,
+                            "data": img.data
+                        ]
+                    ])
+                }
+                if !contentText.isEmpty || newBlocks.isEmpty {
+                    newBlocks.append(["type": "text", "text": contentText])
+                }
             }
             if var last = converted.last,
                (last["role"] as? String) == "user",
                var existingBlocks = last["content"] as? [[String: Any]] {
                 if role == "tool" {
-                    existingBlocks.insert(block, at: 0)
+                    existingBlocks.insert(contentsOf: newBlocks, at: 0)
                 } else {
-                    existingBlocks.append(block)
+                    existingBlocks.append(contentsOf: newBlocks)
                 }
                 last["content"] = existingBlocks
                 converted[converted.count - 1] = last
             } else {
-                converted.append(["role": "user", "content": [block]])
+                converted.append(["role": "user", "content": newBlocks])
             }
         }
         return (converted, systemParts.joined(separator: "\n\n"))
@@ -919,15 +1441,37 @@ final class PluginAiService {
         messages: [[String: Any]],
         tools: [[String: Any]]?,
         maxTokens: Int,
-        temperature: Double
+        temperature: Double,
+        stream: Bool = false,
+        reasoningEffort: String? = nil
     ) -> [String: Any] {
         let converted = anthropicMessages(messages, system: system)
+        var effectiveMaxTokens = max(1024, min(64_000, maxTokens))
         var body: [String: Any] = [
             "model": model,
             "messages": converted.messages,
-            "max_tokens": maxTokens,
-            "temperature": temperature
+            "max_tokens": effectiveMaxTokens
         ]
+        var thinkingEnabled = false
+        if let rawEffort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if rawEffort == "low" || rawEffort == "medium" || rawEffort == "high" {
+                let budget = effortBudgetTokens(rawEffort)
+                if effectiveMaxTokens <= budget {
+                    effectiveMaxTokens = min(64_000, budget + 2048)
+                    body["max_tokens"] = effectiveMaxTokens
+                }
+                body["thinking"] = ["type": "enabled", "budget_tokens": budget]
+                thinkingEnabled = true
+            } else if rawEffort == "off" {
+                body["thinking"] = ["type": "disabled"]
+            }
+        }
+        if !thinkingEnabled {
+            body["temperature"] = temperature
+        }
+        if stream {
+            body["stream"] = true
+        }
         if !converted.systemPrompt.isEmpty {
             body["system"] = converted.systemPrompt
         }

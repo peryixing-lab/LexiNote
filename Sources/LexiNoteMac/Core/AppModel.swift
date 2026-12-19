@@ -172,11 +172,15 @@ final class AppModel: ObservableObject {
     @Published var historyVisible: Bool = false
     @Published var historyTargetNoteID: String?
     @Published var historyRevisionTick: Int = 0
+    @Published var vaultFindReplaceVisible: Bool = false
+    @Published var databaseTableVisible: Bool = false
     /// Used by snapshot rendering and previews to force a presentation for the next editor identity.
     @Published var presentationOverride: EditorPresentation?
 
     let windowID = UUID()
     let plugins: PluginManager
+    let webDavSync: WebDavSyncService
+    let searchIndex = VaultSearchIndex()
     var onOpenNewWindow: ((String) -> Void)?
 
     private var sessionLoaded = false
@@ -200,6 +204,7 @@ final class AppModel: ObservableObject {
         self.initialVaultID = initialVaultID
         self.isPrimaryWindow = isPrimaryWindow
         self.plugins = plugins ?? (inMemory ? PluginManager(ephemeral: true) : PluginManager.shared)
+        self.webDavSync = WebDavSyncService(storage: self.plugins.storage, ephemeral: inMemory)
         self.library.historyPolicy = settings.historyPolicy
 
         let resolvedVaultID: String
@@ -1545,6 +1550,87 @@ final class AppModel: ObservableObject {
                 try? data.write(to: url, options: .atomic)
                 showToast("已导出导图 JSON", symbol: "square.and.arrow.up")
             }
+        }
+    }
+
+    private var isDarkAppearanceActive: Bool {
+        if settings.appearance == .dark { return true }
+        if settings.appearance == .light { return false }
+        return NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    func exportMindMapSVG(_ map: MindMap) {
+        let svg = LexiVisualExportService.exportMindMapToSvg(map, dark: isDarkAppearanceActive)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = sanitizeFileName(map.title) + ".svg"
+        panel.allowedContentTypes = [.svg]
+        if panel.runModal() == .OK, let url = panel.url {
+            try? svg.write(to: url, atomically: true, encoding: .utf8)
+            showToast("已导出导图矢量 SVG", symbol: "square.and.arrow.up")
+        }
+    }
+
+    func exportCanvasJsonCanvas(_ board: CanvasBoard) {
+        guard let json = try? LexiVisualExportService.exportCanvasToJsonCanvas(board) else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = sanitizeFileName(board.title) + ".canvas"
+        panel.allowedContentTypes = [.init(filenameExtension: "canvas"), .json].compactMap { $0 }
+        if panel.runModal() == .OK, let url = panel.url {
+            try? json.write(to: url, atomically: true, encoding: .utf8)
+            showToast("已导出为标准 JSON Canvas (.canvas)", symbol: "square.and.arrow.up")
+        }
+    }
+
+    func importCanvasJsonCanvas() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.init(filenameExtension: "canvas"), .json].compactMap { $0 }
+        if panel.runModal() == .OK, let url = panel.url,
+           let raw = try? String(contentsOf: url, encoding: .utf8) {
+            do {
+                let title = url.deletingPathExtension().lastPathComponent
+                let imported = try LexiVisualExportService.importCanvasFromJsonCanvas(raw, vaultID: activeVaultID, title: title)
+                library.canvases.insert(imported, at: 0)
+                library.saveCanvas(imported)
+                openCanvas(imported.id)
+                showToast("已导入 JSON Canvas：\(imported.title)（\(imported.cards.count) 张卡片）", symbol: "square.and.arrow.down")
+            } catch {
+                showToast("导入 .canvas 失败：\(error.localizedDescription)", symbol: "exclamationmark.triangle")
+            }
+        }
+    }
+
+    func exportCanvasSVG(_ board: CanvasBoard) {
+        let svg = LexiVisualExportService.exportCanvasToSvg(board, dark: isDarkAppearanceActive)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = sanitizeFileName(board.title) + ".svg"
+        panel.allowedContentTypes = [.svg]
+        if panel.runModal() == .OK, let url = panel.url {
+            try? svg.write(to: url, atomically: true, encoding: .utf8)
+            showToast("已导出白板矢量 SVG", symbol: "square.and.arrow.up")
+        }
+    }
+
+    func exportGraphSVG(nodes: [GraphNode], edges: [GraphEdge], positions: [String: CGPoint], size: CGSize) {
+        let svg = LexiVisualExportService.exportGraphToSvg(nodes: nodes, edges: edges, positions: positions, size: size, dark: isDarkAppearanceActive)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "知萤关系图谱.svg"
+        panel.allowedContentTypes = [.svg]
+        if panel.runModal() == .OK, let url = panel.url {
+            try? svg.write(to: url, atomically: true, encoding: .utf8)
+            showToast("已导出关系图谱矢量 SVG", symbol: "square.and.arrow.up")
+        }
+    }
+
+    func exportDatabaseCSV(rows: [VaultDatabaseRow], columns: [String]) {
+        let csv = VaultDatabaseEngine.exportCsv(rows: rows, propertyColumns: columns)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "知萤笔记属性表.csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        if panel.runModal() == .OK, let url = panel.url {
+            try? csv.write(to: url, atomically: true, encoding: .utf8)
+            showToast("已导出属性表格 CSV（\(rows.count) 条记录）", symbol: "tablecells")
         }
     }
 

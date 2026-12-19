@@ -174,6 +174,9 @@ struct MindMapWorkspaceView: View {
                 Button("导出 JSON 数据…") {
                     model.exportMindMapJSON(map)
                 }
+                Button("导出矢量 SVG…") {
+                    model.exportMindMapSVG(map)
+                }
                 Divider()
                 Button("删除思维导图", role: .destructive) {
                     model.deleteMap(map.id)

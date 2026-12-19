@@ -114,6 +114,69 @@ module.exports = definePlugin({
           controller.notify('Harness 已完成本轮整理');
         }
       }));
+
+      async function runInlineSelectionAction(actionLabel, instruction, preferReplace) {
+        await view.ready;
+        await ctx.views.open('harness');
+        let selectedText = '';
+        let inlineSelection;
+        try {
+          const activeEditor = ctx.editor && typeof ctx.editor.active === 'function'
+            ? await ctx.editor.active()
+            : null;
+          if (activeEditor && typeof activeEditor.content === 'string' && activeEditor.selection) {
+            const from = Math.max(0, Number(activeEditor.selection.from) || 0);
+            const to = Math.max(from, Math.min(activeEditor.content.length, Number(activeEditor.selection.to) || from));
+            if (to > from) {
+              selectedText = activeEditor.content.slice(from, to);
+              inlineSelection = { noteId: activeEditor.noteId, from, to, content: activeEditor.content };
+            }
+          }
+        } catch (_err) {
+          selectedText = '';
+        }
+        if (!selectedText.trim()) { controller.notify('请先选中要处理的文字'); return; }
+        if (selectedText.length > 6000) { controller.notify('选区超过 6000 字，请分段处理'); return; }
+        const prompt = preferReplace
+            ? `${instruction}\n\n请直接调用 \`replace_selection\` 将修改后的文本写回当前选区（会自动生成可撤销卡片）：\n\n\`\`\`\n${selectedText}\n\`\`\``
+            : `${instruction}\n\n当前选中文本：\n\n\`\`\`\n${selectedText}\n\`\`\``;
+        await controller.send(prompt, { images: [], inlineSelection: preferReplace ? inlineSelection : undefined });
+        controller.notify(`Harness 已完成${actionLabel}`);
+      }
+
+      ctx.subscriptions.add(ctx.commands.register({
+        id: 'harness-inline-polish',
+        title: 'Harness：润色选中内容',
+        run: () => runInlineSelectionAction('润色', '请润色以下内容，使其更清晰、精炼、地道，保留原意与 Markdown 格式。', true)
+      }));
+
+      ctx.subscriptions.add(ctx.commands.register({
+        id: 'harness-inline-summarize',
+        title: 'Harness：总结选中内容',
+        run: () => runInlineSelectionAction('总结', '请提炼以下内容的核心要点与结论（用简洁 Markdown 列表呈现）。', false)
+      }));
+
+      ctx.subscriptions.add(ctx.commands.register({
+        id: 'harness-inline-translate',
+        title: 'Harness：翻译选中内容',
+        run: () => runInlineSelectionAction('翻译', '请将以下内容进行自然流畅的中英互译（中文译为英文，英文译为中文），保持原格式与术语准确。', true)
+      }));
+
+      ctx.subscriptions.add(ctx.commands.register({
+        id: 'harness-inline-explain',
+        title: 'Harness：解释选中内容',
+        run: () => runInlineSelectionAction('解释', '请用通俗清晰的方式解释以下内容的核心概念、逻辑和背景。', false)
+      }));
+
+      ctx.subscriptions.add(ctx.commands.register({
+        id: 'harness-ask-selection',
+        title: 'Harness：针对当前选区提问',
+        run: async () => {
+          await view.ready;
+          await ctx.views.open('harness');
+          controller.focusComposerWithSelection && await controller.focusComposerWithSelection();
+        }
+      }));
     }
 
     await saveSession(ctx, holder.session);

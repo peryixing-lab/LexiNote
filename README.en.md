@@ -78,8 +78,8 @@ The HarmonyOS edition can be installed directly via Huawei AppGallery, while mac
 | Platform / Artifact | Version / Channel | Requirements & Signing Notes | Download |
 | :--- | :--- | :--- | :--- |
 | **HarmonyOS Official** | Huawei AppGallery | Native HarmonyOS NEXT app; recommended for automatic installation and updates | [Open on AppGallery ↗](https://appgallery.huawei.com/app/detail?id=com.lovexjy.lexinote&channelId=SHARE&source=appshare) |
-| **macOS (ARM64 DMG)** | `v2.0.2-macos` | Apple Silicon, macOS 14+; ad-hoc local signature, not Apple-notarized | [LexiNote 2.0.2 (macOS)](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.2-macos) |
-| **HarmonyOS (HAP)** | `v2.0.1` | Release-mode **unsigned** HAP; sign with your own developer certificate before sideloading | [LexiNote 2.0.1](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.1) |
+| **macOS (ARM64 DMG)** | `v2.1.0` | Apple Silicon, macOS 14+; ad-hoc local signature, not Apple-notarized | [LexiNote 2.1.0](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.1.0) |
+| **HarmonyOS (HAP)** | `v2.1.0` | Release-mode **unsigned** HAP; sign with your own developer certificate before sideloading | [LexiNote 2.1.0](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.1.0) |
 | **Checksums** | Every Release | Each release includes `SHA256SUMS.txt` to verify package integrity | See each Release page |
 
 > Platform capabilities and UI details vary across operating systems; please read the corresponding platform guide before use.
@@ -88,9 +88,9 @@ The HarmonyOS edition can be installed directly via Huawei AppGallery, while mac
 
 ## Harness Agent Plugin
 
-- **Download & Install**: Download the [Harness Plugin ZIP](https://github.com/peryixing-lab/LexiNote/releases/download/v2.0.1/harness-lexinote-harness.zip), then import it locally in **Settings → Plugins** and grant permissions per item as needed.
-- **Source & Version Status**: On `main`, the plugin source lives at [plugins/harness](plugins/harness) (currently version **`1.6.0`**; the Release archive link above still points to the published **`1.5.0`** bundle).
-- **Capabilities & Data Isolation**: The plugin provides multi-model configuration, conversation sessions, and history management. On supporting hosts, API keys are isolated per plugin by the host so the plugin itself cannot read them back. Keys in the host's local sandbox are not additionally encrypted, and the plugin host remains experimental — **only install plugins from trusted sources or after reviewing their source code**.
+- **Download & Install**: Download the [Harness Plugin ZIP](https://github.com/peryixing-lab/LexiNote/releases/download/v2.1.0/harness-lexinote-harness.zip), then import it locally in **Settings → Plugins** and grant permissions per item as needed.
+- **Source & Version Status**: On `main`, the plugin source lives at [plugins/harness](plugins/harness) (currently version **`2.0.0`**, published in the `v2.1.0` Release with streaming, true cancel, reasoning effort, vision input, custom vault skills, `/` slash palette, semantic search, and inline selection rewrites).
+- **Capabilities & Data Isolation**: The plugin provides multi-model configuration, conversation sessions, and history management. On supporting hosts, API keys are isolated per plugin by the host so the plugin itself cannot read them back. API keys are encrypted at rest by supporting hosts (Asset Store Kit hardware-backed vault on HarmonyOS; AES-256-GCM + Keychain master key on macOS), and the plugin host remains experimental — **only install plugins from trusted sources or after reviewing their source code**.
 - **Docs & Host Runtime**: See [Harness Documentation](plugins/harness/README.md) for plugin build and test instructions; the plugin SDK, contracts, and host runtime source reside in [packages/ on the HarmonyOS branch](https://github.com/peryixing-lab/LexiNote/tree/HarmonyOS/packages).
 - **Inspirations**: The Harness architecture draws inspiration from [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and [dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage).
 
@@ -102,6 +102,8 @@ The HarmonyOS edition can be installed directly via Huawei AppGallery, while mac
 
 | Document / Directory | Description |
 | :--- | :--- |
+| [v2.1.0 Release Notes](docs/RELEASE_NOTES_2.1.0.md) | Complete 2.1.0 changelog across HarmonyOS, macOS, and Harness 2.0 |
+| [v2.1.0 App Store Update Copy](docs/APP_STORE_UPDATE_2.1.0.md) | Concise and full store listing update notes (ZH) |
 | [Branch Layout & Workflow](docs/BRANCHES.md) | Multi-platform branch structure and daily switching workflow |
 | [Platform PR Guidelines & Templates](docs/PR_GUIDELINES.md) | Checklist and PR templates for platform-specific branches |
 | [HarmonyOS Platform Guide](docs/HarmonyOS.md) | HarmonyOS feature scope, directory constraints, and build guide |
@@ -110,7 +112,7 @@ The HarmonyOS edition can be installed directly via Huawei AppGallery, while mac
 | [Plugin API Reference](docs/plugin-api-reference.md) · [Plugin Security](docs/plugin-security.md) | Host capabilities and permission-isolation security boundaries |
 | [Obsidian Compatibility](docs/obsidian-compatibility.md) | Supported Markdown syntax and vault feature matrix |
 | [Contributing Guide](CONTRIBUTING.md) · [Architecture RFCs](rfcs/README.md) | Contribution workflow and major architectural RFC records |
-| [plugins/harness](plugins/harness) | LexiNote Harness agent plugin source (`1.6.0`) |
+| [plugins/harness](plugins/harness) | LexiNote Harness agent plugin source (`2.0.0`) |
 
 ---
 

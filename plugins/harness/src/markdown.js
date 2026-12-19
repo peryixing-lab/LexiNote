@@ -66,7 +66,7 @@ function isUnsafeHref(href) {
   return /^(?:javascript|vbscript|data):/i.test(clean);
 }
 
-function renderInline(tokens, parent, options, inListItem) {
+function renderInline(tokens, parent, options, inListItem, listItemEl) {
   if (!Array.isArray(tokens)) {
     return;
   }
@@ -82,10 +82,17 @@ function renderInline(tokens, parent, options, inListItem) {
         checkedListItem = true;
         const taskMatch = /^\[([ xX])\]\s+([\s\S]*)$/.exec(textContent);
         if (taskMatch) {
+          const checked = taskMatch[1].toLowerCase() === 'x';
+          if (listItemEl && listItemEl.classList) {
+            listItemEl.classList.add('harness-task-item');
+            if (checked) {
+              listItemEl.classList.add('harness-task-done');
+            }
+          }
           const box = document.createElement('input');
           box.type = 'checkbox';
           box.disabled = true;
-          box.checked = taskMatch[1].toLowerCase() === 'x';
+          box.checked = checked;
           top().appendChild(box);
           appendTextNode(top(), ' ');
           textContent = taskMatch[2];
@@ -156,12 +163,22 @@ function renderMarkdown(source, optionsOrCallback) {
     }
     if (token.type === 'inline') {
       const parentEl = top();
-      const inListItem = !inlineTaskConsumed && stack.some((el) => String(el.tagName || '').toLowerCase() === 'li');
+      let listItemEl = null;
+      if (!inlineTaskConsumed) {
+        for (let s = stack.length - 1; s >= 0; s -= 1) {
+          if (String(stack[s].tagName || '').toLowerCase() === 'li') {
+            listItemEl = stack[s];
+            break;
+          }
+        }
+      }
+      const inListItem = Boolean(listItemEl);
       if (inListItem) {
         inlineTaskConsumed = true;
       }
-      renderInline(token.children || [], parentEl, options, inListItem);
+      renderInline(token.children || [], parentEl, options, inListItem, listItemEl);
     } else if (token.type === 'fence' || token.type === 'code_block') {
+      const wrap = createElement('div', 'harness-code-block');
       const pre = document.createElement('pre');
       const code = document.createElement('code');
       const info = String(token.info || '').trim().split(/\s+/)[0];
@@ -169,8 +186,24 @@ function renderMarkdown(source, optionsOrCallback) {
         code.setAttribute('data-lang', info);
       }
       code.textContent = token.content || '';
+      const hasCopy = Boolean(options && typeof options.onCopy === 'function');
+      if (info || hasCopy) {
+        const head = createElement('div', 'harness-code-head');
+        head.appendChild(createElement('span', 'harness-code-lang', info || 'code'));
+        if (hasCopy) {
+          const copyBtn = createElement('button', 'harness-code-copy', '复制');
+          copyBtn.type = 'button';
+          copyBtn.setAttribute('aria-label', '复制代码');
+          copyBtn.addEventListener('click', () => {
+            options.onCopy(token.content || '', copyBtn);
+          });
+          head.appendChild(copyBtn);
+        }
+        wrap.appendChild(head);
+      }
       pre.appendChild(code);
-      top().appendChild(pre);
+      wrap.appendChild(pre);
+      top().appendChild(wrap);
     } else if (token.type === 'hr') {
       top().appendChild(document.createElement('hr'));
     } else if (token.nesting === 1) {

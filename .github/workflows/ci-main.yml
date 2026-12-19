@@ -1,0 +1,48 @@
+name: CI (main · Harness & Docs)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  harness-and-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugins/harness/package-lock.json
+
+      - name: Install Harness dependencies
+        working-directory: plugins/harness
+        run: npm ci
+
+      - name: Run Harness unit tests
+        working-directory: plugins/harness
+        run: npm test
+
+      - name: Build standalone Harness package
+        working-directory: plugins/harness
+        run: npm run build
+
+      - name: Verify Harness dist artifacts are up to date
+        working-directory: plugins/harness
+        run: npm run build:check
+
+      - name: Verify Harness manifest targets
+        working-directory: plugins/harness
+        run: |
+          node -e "
+            const m = require('./manifest.json');
+            if (!Array.isArray(m.targets) || !m.targets.includes('harmonyos') || !m.targets.includes('macos')) {
+              throw new Error('Harness manifest must declare harmonyos and macos targets');
+            }
+            console.log('Harness manifest OK:', m.id, m.version, m.targets);
+          "

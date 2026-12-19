@@ -352,7 +352,12 @@ async function stageProposal(ctx, store, input) {
     let afterContent = '';
     let selectionRange = null;
     if (kind === 'replace_selection') {
-      const fallbackSel = isObject(input.selection) ? input.selection : snapshot.selection;
+      const expected = input.inlineSelection;
+      if (expected && (expected.noteId !== snapshot.noteId || expected.content !== beforeContent ||
+          !snapshot.selection || expected.from !== snapshot.selection.from || expected.to !== snapshot.selection.to)) {
+        throw new Error('笔记或选区发生了变化，已取消写入，请重新选中文字');
+      }
+      const fallbackSel = expected || (isObject(input.selection) ? input.selection : snapshot.selection);
       const fromRaw = isObject(fallbackSel) ? Number(fallbackSel.from) : 0;
       const toRaw = isObject(fallbackSel) ? Number(fallbackSel.to) : 0;
       const from = Math.max(0, Math.min(beforeContent.length, Math.floor(fromRaw || 0)));

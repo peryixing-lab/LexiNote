@@ -9,6 +9,7 @@ const {
   titleFromInput
 } = require('./session');
 const { TOOL_DEFINITIONS, executeTool } = require('./tools');
+const { resolveSkills } = require('./skills');
 const { formatContextForModel, toContextMeta } = require('./context');
 const { extractCitations, mergeCitationsWithContext } = require('./citations');
 const { parseJson, text, errorText, normalizePath } = require('./util');
@@ -83,13 +84,37 @@ function injectTurnContext(modelMessages, formattedContext) {
   return modelMessages;
 }
 
+// Reserve room in the 6 MiB RPC envelope for tools, context and conversation history.
+function imagesFitRequest(images) {
+  return images.reduce((size, img) => size + img.data.length, 0) <= 4 * 1024 * 1024;
+}
+
 async function runTurn(ctx, session, input, hooks) {
   const prompt = text(input).trim();
-  if (prompt.length === 0) {
+  const images = hooks && Array.isArray(hooks.images)
+    ? hooks.images.filter((img) => img && typeof img.mimeType === 'string' && typeof img.data === 'string' && img.data.length > 0).slice(0, 4)
+    : [];
+  if (prompt.length === 0 && images.length === 0) {
     return;
   }
-  titleFromInput(session, prompt);
-  ensureSystem(session, buildSystemPrompt(ctx));
+  if (!imagesFitRequest(images)) { throw new Error('图片总大小超出限制，请减少图片或压缩后再发送'); }
+  session.aborted = false;
+  const effectivePrompt = prompt.length > 0 ? prompt : '请分析我附上的图片内容。';
+  titleFromInput(session, effectivePrompt);
+  let skillsList = null;
+  try {
+    skillsList = await resolveSkills(ctx);
+  } catch (_err) {
+    skillsList = null;
+  }
+  ensureSystem(session, buildSystemPrompt(ctx, skillsList));
+
+  const rawEffort = hooks && typeof hooks.reasoningEffort === 'string'
+    ? hooks.reasoningEffort
+    : (typeof session.reasoningEffort === 'string' ? session.reasoningEffort : '');
+  const reasoningEffort = ['off', 'low', 'medium', 'high'].includes(rawEffort.trim().toLowerCase())
+    ? rawEffort.trim().toLowerCase()
+    : '';
 
   const ctxRes = hooks && hooks.contextResult ? hooks.contextResult : null;
   const contextMeta = ctxRes ? toContextMeta(ctxRes) : null;
@@ -124,12 +149,18 @@ async function runTurn(ctx, session, input, hooks) {
   const toolHooks = {
     changesStore: hooks && hooks.changesStore,
     contextResult: ctxRes,
+    inlineSelection: hooks && hooks.inlineSelection,
     recordNote: registerKnown,
     onProposal
   };
 
-  session.messages.push(createMessage('user', prompt, contextMeta ? { contextMeta } : undefined));
-  session.aborted = false;
+  const userExtra = {};
+  if (contextMeta) { userExtra.contextMeta = contextMeta; }
+  if (images.length > 0) {
+    userExtra.images = images;
+    userExtra.imageNames = images.map((img, i) => text(img.name) || `图片 ${i + 1}`);
+  }
+  session.messages.push(createMessage('user', effectivePrompt, Object.keys(userExtra).length > 0 ? userExtra : undefined));
   await saveSession(ctx, session);
   emit(hooks, { kind: 'user' });
 
@@ -144,20 +175,81 @@ async function runTurn(ctx, session, input, hooks) {
       }
       emit(hooks, { kind: 'status', text: step === 0 ? '正在思考…' : `继续处理（第 ${step + 1} 轮）…` });
       const modelMessages = injectTurnContext(historyForModel(session), formattedContext);
-      const reply = await ctx.ai.chat({
-        messages: modelMessages,
-        tools: TOOL_DEFINITIONS,
-        maxTokens: 4096,
-        temperature: 0.3
-      });
+      const streamId = `s_${Date.now().toString(36)}_${step}_${Math.floor(Math.random() * 1e5).toString(36)}`;
+      session.activeStreamId = streamId;
+      let streamText = '';
+      let streamReasoning = '';
+      let streamUsage = null;
+      let reply;
+      try {
+        const requestBase = {
+          messages: modelMessages,
+          tools: toolHooks.inlineSelection
+            ? TOOL_DEFINITIONS.filter((tool) => tool.name === 'replace_selection')
+            : TOOL_DEFINITIONS,
+          maxTokens: 4096,
+          temperature: 0.3
+        };
+        if (reasoningEffort) {
+          requestBase.reasoningEffort = reasoningEffort;
+        }
+        if (ctx && ctx.ai && typeof ctx.ai.chatStream === 'function') {
+          reply = await ctx.ai.chatStream(Object.assign({ streamId }, requestBase), (chunk) => {
+            if (!chunk || typeof chunk !== 'object' || session.aborted) { return; }
+            if (chunk.kind === 'text' && typeof chunk.text === 'string' && chunk.text.length > 0) {
+              streamText += chunk.text;
+              emit(hooks, { kind: 'assistant-delta', text: streamText, reasoning: streamReasoning, usage: streamUsage });
+            } else if (chunk.kind === 'reasoning' && typeof chunk.reasoning === 'string' && chunk.reasoning.length > 0) {
+              streamReasoning += chunk.reasoning;
+              emit(hooks, { kind: 'assistant-delta', text: streamText, reasoning: streamReasoning, usage: streamUsage });
+            } else if (chunk.kind === 'usage' && chunk.usage && typeof chunk.usage === 'object') {
+              streamUsage = {
+                inputTokens: Number(chunk.usage.inputTokens) || 0,
+                outputTokens: Number(chunk.usage.outputTokens) || 0
+              };
+              emit(hooks, { kind: 'assistant-delta', text: streamText, reasoning: streamReasoning, usage: streamUsage });
+            }
+          });
+        } else {
+          reply = await ctx.ai.chat(requestBase);
+        }
+      } catch (err) {
+        const errCode = err && typeof err.code === 'string' ? err.code : '';
+        if (session.aborted || errCode === 'E_CANCELLED') {
+          if (streamText.trim().length > 0 || streamReasoning.trim().length > 0) {
+            const partial = createMessage('assistant', streamText, {
+              reasoning: streamReasoning,
+              toolCalls: [],
+              stopped: true,
+              usage: streamUsage || undefined
+            });
+            lastAssistantMsg = partial;
+            session.messages.push(partial);
+            emit(hooks, { kind: 'assistant', message: partial });
+            await saveSession(ctx, session);
+          }
+          emit(hooks, { kind: 'status', text: '已停止' });
+          break;
+        }
+        throw err;
+      } finally {
+        session.activeStreamId = '';
+      }
       if (session.aborted) {
         emit(hooks, { kind: 'status', text: '已停止' });
         break;
       }
       const calls = normalizeCalls(reply.toolCalls);
-      const assistant = createMessage('assistant', reply.text || '', {
-        reasoning: reply.reasoning || '',
-        toolCalls: calls
+      const replyUsage = reply && reply.usage && typeof reply.usage === 'object'
+        ? {
+            inputTokens: Number(reply.usage.inputTokens) || 0,
+            outputTokens: Number(reply.usage.outputTokens) || 0
+          }
+        : streamUsage;
+      const assistant = createMessage('assistant', reply.text || streamText || '', {
+        reasoning: reply.reasoning || streamReasoning || '',
+        toolCalls: calls,
+        usage: replyUsage && (replyUsage.inputTokens > 0 || replyUsage.outputTokens > 0) ? replyUsage : undefined
       });
       lastAssistantMsg = assistant;
 
@@ -268,14 +360,25 @@ async function runTurn(ctx, session, input, hooks) {
       attachedProposals = true;
     }
     session.aborted = false;
+    session.activeStreamId = '';
     await saveSession(ctx, session);
     emit(hooks, { kind: 'done' });
   }
 }
 
-function stopTurn(session) {
+function stopTurn(session, ctx) {
+  if (!session || typeof session !== 'object') { return false; }
   session.aborted = true;
+  const streamId = typeof session.activeStreamId === 'string' ? session.activeStreamId : '';
+  if (streamId && ctx && ctx.ai && typeof ctx.ai.cancel === 'function') {
+    try {
+      const p = ctx.ai.cancel(streamId);
+      if (p && typeof p.catch === 'function') { p.catch(() => {}); }
+    } catch (_error) {
+      // Best-effort cancellation must never throw into UI handlers.
+    }
+  }
   return true;
 }
 
-module.exports = { runTurn, stopTurn, MAX_STEPS, normalizeCalls, injectTurnContext, errorText };
+module.exports = { imagesFitRequest, runTurn, stopTurn, MAX_STEPS, normalizeCalls, injectTurnContext, errorText };

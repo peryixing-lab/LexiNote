@@ -1,12 +1,12 @@
 {
   "name": "lexinote-harness",
-  "version": "1.6.0",
+  "version": "2.0.0",
   "private": true,
   "license": "GPL-3.0",
   "scripts": {
     "build": "node build.cjs",
     "build:check": "node build.cjs --check",
-    "test": "node tests/history.cjs && node tests/diff-changes.cjs",
+    "test": "node tests/history.cjs && node tests/diff-changes.cjs && node tests/streaming.cjs && node tests/harness-20.cjs",
     "test:host": "node tests/profile-store.cjs"
   },
   "devDependencies": {

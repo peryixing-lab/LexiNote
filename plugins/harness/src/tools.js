@@ -1,7 +1,7 @@
 'use strict';
 
 const { clip, text, normalizePath, dirname, errorText, previewArguments, isObject } = require('./util');
-const { findSkill, catalog } = require('./skills');
+const { findSkill, findSkillAsync, resolveSkills, catalog } = require('./skills');
 const { formatDiffText } = require('./diff');
 const { loadChanges, stageProposal, applyProposal, describeProposal } = require('./changes');
 const { lineRangeForOffsets, isPermissionError } = require('./context');
@@ -44,6 +44,18 @@ const TOOL_DEFINITIONS = [
       type: 'object',
       properties: {
         query: { type: 'string', description: '搜索关键词，可用空格分隔多个词' },
+        limit: { type: 'number', description: '返回条数，默认 8，最大 20' }
+      },
+      required: ['query']
+    }
+  },
+  {
+    name: 'semantic_search_notes',
+    description: '基于语义与主题相关性检索整个知识库（适合自然语言提问、概念查找或跨笔记 RAG 问答）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '自然语言问题或核心主题' },
         limit: { type: 'number', description: '返回条数，默认 8，最大 20' }
       },
       required: ['query']
@@ -936,6 +948,7 @@ async function replaceSelection(ctx, args, hooks) {
       path: pathHint,
       content: replacement,
       selection: fallbackSelection,
+      inlineSelection: hooks && hooks.inlineSelection,
       reason: args.reason
     });
   } catch (error) {
@@ -1497,19 +1510,56 @@ function todoWrite(session, args) {
   return result('更新待办', `${next.length} 项`, lines.join('\n'), false);
 }
 
-function loadSkill(args) {
-  const name = text(args.name).trim();
-  const skill = findSkill(name);
-  if (!skill) {
-    return failure('skill', `未知技能：${name || '(空)'}。可用技能：\n${catalog()}`);
+async function semanticSearchNotes(ctx, args, hooks) {
+  const denied = requireCapability(ctx, 'vault.read', 'semantic_search_notes');
+  if (denied) { return denied; }
+  const query = text(args.query).trim();
+  if (!query) { return failure('semantic_search_notes', '请提供检索问题或主题'); }
+  const limit = Math.min(20, Math.max(1, Number(args.limit) || 8));
+  if (ctx.vault && typeof ctx.vault.semanticSearch === 'function') {
+    try {
+      const hits = await ctx.vault.semanticSearch(query, limit);
+      if (Array.isArray(hits) && hits.length > 0) {
+        const lines = hits.map((hit) => {
+          const refPath = normalizePath(hit.path || `${hit.title || '未命名'}.md`);
+          recordNote(hooks, { id: hit.fileId || '', path: refPath, name: hit.title || refPath });
+          const scorePct = typeof hit.score === 'number' ? `${Math.round(hit.score * 100)}%` : '';
+          const tagsStr = Array.isArray(hit.tags) && hit.tags.length > 0 ? ` [${hit.tags.slice(0, 4).join(', ')}]` : '';
+          return `- ${refPath} (${scorePct}${tagsStr})\n  ${clip(hit.snippet || '', 140)}`;
+        });
+        return result('语义检索', `${hits.length} 条相关笔记`, lines.join('\n'), false);
+      }
+      if (Array.isArray(hits)) {
+        return result('语义检索', '0 条命中', `未找到与「${query}」语义相关的笔记。`, false);
+      }
+    } catch (error) {
+      const code = error && typeof error.code === 'string' ? error.code : '';
+      if (code !== 'E_UNSUPPORTED_API') {
+        return failure('semantic_search_notes', errorText(error));
+      }
+    }
   }
-  return result(`技能：${skill.name}`, skill.description,
+  return searchNotes(ctx, { query, limit }, hooks);
+}
+
+async function loadSkill(ctx, args) {
+  const name = text(args.name).trim();
+  const all = await resolveSkills(ctx);
+  const skill = findSkill(name, all);
+  if (!skill) {
+    return failure('skill', `未知技能：${name || '(空)'}。可用技能：\n${catalog(all)}`);
+  }
+  const origin = skill.source === 'vault' && skill.path ? `（来自知识库：${skill.path}）` : '';
+  return result(`技能：${skill.name}`, `${skill.description}${origin}`,
     `# ${skill.name}\n\n${skill.whenToUse}\n\n${skill.content}`, false);
 }
 
 /** Executes one tool call. Always resolves; failures become transcript text. */
 async function executeTool(ctx, session, name, args, hooks) {
   const toolName = text(name);
+  if (hooks && hooks.inlineSelection && toolName !== 'replace_selection') {
+    return failure(toolName, '行内改写只允许替换原选区');
+  }
   if (!TOOL_NAMES.has(toolName)) {
     return failure(toolName || 'unknown', '未知工具');
   }
@@ -1518,6 +1568,7 @@ async function executeTool(ctx, session, name, args, hooks) {
     if (toolName === 'get_workspace_status') { return await getWorkspaceStatus(ctx, hooks); }
     if (toolName === 'list_notes') { return await listNotes(ctx, input); }
     if (toolName === 'search_notes') { return await searchNotes(ctx, input, hooks); }
+    if (toolName === 'semantic_search_notes') { return await semanticSearchNotes(ctx, input, hooks); }
     if (toolName === 'read_note') { return await readNote(ctx, input, hooks); }
     if (toolName === 'create_note') { return await createNote(ctx, input, hooks); }
     if (toolName === 'update_note') { return await updateNote(ctx, input, hooks); }
@@ -1544,7 +1595,7 @@ async function executeTool(ctx, session, name, args, hooks) {
     if (toolName === 'list_app_commands') { return await listAppCommands(ctx); }
     if (toolName === 'run_app_command') { return await runAppCommand(ctx, input); }
     if (toolName === 'todo_write') { return todoWrite(session, input); }
-    if (toolName === 'skill') { return loadSkill(input); }
+    if (toolName === 'skill') { return await loadSkill(ctx, input); }
   } catch (error) {
     return failure(toolName, errorText(error));
   }

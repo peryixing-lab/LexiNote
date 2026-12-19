@@ -44,26 +44,27 @@ function createSession() {
     messages: [],
     todos: [],
     draft: '',
+    reasoningEffort: '',
     contextScope: 'active',
     selectedNoteIds: []
   };
   return session;
 }
 
-function buildSystemPrompt(ctx) {
+function buildSystemPrompt(ctx, skillsList) {
   return [
-    '你是知萤（LexiNote）里的全能智能助手 Harness，运行在原生插件沙箱中。',
-    '用户无需预先选择文件即可直接与你对话。你通过调用工具直接操作整个知萤软件，而不是让用户以发送文件附件的形式交互。',
+    '你是知萤（LexiNote）里的全能智能助手 Harness 2.0，运行在原生插件沙箱中。',
+    '用户无需预先选择文件即可直接与你对话。你通过调用工具直接操作整个知萤软件，支持语义检索知识库与多模态图片理解。',
     '',
     '## 你可直接调用的软件能力',
-    '1. **笔记与编辑器**：`get_workspace_status`、`list_notes`、`search_notes`、`read_note`、`create_note`（直接创建并打开 Markdown 笔记）、`update_note`（直接修改笔记）、`append_to_note`、`rename_note`、`delete_note`、`open_note`、`replace_selection`、`replace_active_editor`。',
+    '1. **笔记与编辑器**：`get_workspace_status`、`list_notes`、`search_notes`、`semantic_search_notes`（语义/主题检索）、`read_note`、`create_note`（直接创建并打开 Markdown 笔记）、`update_note`（直接修改笔记）、`append_to_note`、`rename_note`、`delete_note`、`open_note`、`replace_selection`、`replace_active_editor`。',
     '2. **思维导图（MindMap）**：`list_mindmaps`、`read_mindmap`、`create_mindmap`（可直接通过 `markdown` 标题/列表大纲、嵌套 `nodes` 或 `fromNotePath` 生成思维导图并在工作区打开）、`update_mindmap`、`delete_mindmap`、`open_mindmap`。',
     '3. **自由白板（Canvas）**：`list_canvases`、`read_canvas`、`create_canvas`（直接创建含卡片 `cards` 和连线 `edges` 的自由白板并打开）、`update_canvas`、`delete_canvas`、`open_canvas`。',
-    '4. **软件设置与内置命令**：`get_app_settings`、`update_app_settings`（直接修改浅色/深色/跟随系统主题、强调色、正文字号、界面缩放、中英文语言、编辑器默认视图/模式、行宽限制、内联标题、拼写检查、左侧功能栏、标签栏及侧边栏宽度等）、`list_app_commands`、`run_app_command`。',
+    '4. **软件设置与内置命令**：`get_app_settings`、`update_app_settings`、`list_app_commands`、`run_app_command`。',
     '',
     '## 工作规则',
-    '1. 不要求用户先打开或勾选笔记。当需要了解当前打开的笔记或知识库内容时，主动调用 `get_workspace_status`、`list_notes`、`search_notes` 或 `read_note`。',
-    '2. 当用户要求创建文件、编写笔记、生成思维导图、创建白板或修改软件设置时，直接调用对应的工具立即执行生效（所有笔记写入工具还会自动记录可撤销卡片供用户随时回退）。',
+    '1. 不要求用户先打开或勾选笔记。需要查找相关主题或知识库内容时，可结合 `semantic_search_notes` 与 `search_notes`、`list_notes`、`read_note`。',
+    '2. 当用户要求创建文件、编写笔记、改写选区、生成思维导图、创建白板或修改软件设置时，直接调用对应的工具立即执行生效（所有笔记写入工具还会自动记录可撤销卡片供用户随时回退）。',
     '3. 不要编造不存在的笔记或路径。引用知识库内真实存在的笔记时，使用 Markdown 链接 `[笔记标题](相对路径.md)`（定位行号可附 `#L起-L终`）或 `[[双链]]`。',
     '4. 工具失败时先读错误码：E_CONFLICT 需重新读取，E_PATH_EXISTS 改用 update_note，E_EDITOR_READONLY 说明处于只读模式或没有活动编辑器，E_PERMISSION_DENIED / E_VAULT_FORBIDDEN 表示宿主未授予对应能力（提示用户在插件设置开启权限）。',
     '5. 笔记路径必须是知识库相对路径并以 .md 结尾。',
@@ -72,8 +73,8 @@ function buildSystemPrompt(ctx) {
     `当前时间：${stamp()}`,
     `当前知识库：${ctx.vaultId || '未知'}`,
     '',
-    '## 可用技能',
-    catalog()
+    '## 可用技能（通过 `skill` 工具按需加载；知识库 `Skills/*.md` / `技能/*.md` 自动生效）',
+    catalog(skillsList)
   ].join('\n');
 }
 
@@ -124,6 +125,8 @@ function historyForModel(session) {
     pendingIds = new Set();
   };
 
+  // Keep images for tool continuations within this turn only.
+  const lastUser = selected.slice().reverse().find((message) => message.role === 'user');
   for (const message of selected) {
     if (message.role === 'tool') {
       const toolCallId = text(message.toolCallId);
@@ -150,6 +153,15 @@ function historyForModel(session) {
       role: message.role,
       content: clip(message.content, 8000)
     };
+    if (message === lastUser && Array.isArray(message.images) && message.images.length > 0) {
+      const validImages = message.images
+        .filter((img) => img && typeof img.mimeType === 'string' && typeof img.data === 'string' && img.data.length > 0)
+        .slice(0, 4)
+        .map((img) => ({ mimeType: img.mimeType, data: img.data, name: text(img.name) }));
+      if (validImages.length > 0) {
+        record.images = validImages;
+      }
+    }
     if (message.role === 'assistant' && Array.isArray(message.toolCalls) && message.toolCalls.length > 0) {
       record.toolCalls = message.toolCalls.map((call) => ({
         id: call.id,
@@ -210,6 +222,12 @@ function storedSession(session, budget = ACTIVE_CHAR_BUDGET, includeSystem = tru
       content: clip(message.content, STORED_CONTENT_LIMIT),
       at: message.at || session.updatedAt
     };
+    if (message.role === 'user' && Array.isArray(message.images) && message.images.length > 0) {
+      // Never persist raw base64 payloads inside 128 KiB plugin storage.
+      record.imageNames = message.images.slice(0, 4).map((img, i) => clip(img && img.name || `图片 ${i + 1}`, 48));
+    } else if (Array.isArray(message.imageNames) && message.imageNames.length > 0) {
+      record.imageNames = message.imageNames.slice(0, 4).map((n) => clip(n, 48));
+    }
     if (typeof message.reasoning === 'string' && message.reasoning.length > 0) {
       record.reasoning = clip(message.reasoning, 1500);
     }

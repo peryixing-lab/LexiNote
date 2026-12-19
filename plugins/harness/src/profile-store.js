@@ -739,13 +739,13 @@ function createLegacyProfileContext(ctx) {
       apiKey: profile.apiKey, maxTokens: profile.maxTokens, temperature: profile.temperature });
   }
 
-  async function request(method, params) {
+  async function request(method, params, onChunk) {
     const profile = active(await load());
     if (typeof ctx.ai[method] !== 'function') { fail('E_UNSUPPORTED_API', `当前知萤未提供 ${method} 接口`); }
     let reply;
     await enqueueDispatch(async () => {
       await ensureBinding(profile);
-      reply = { promise: ctx.ai[method](params) };
+      reply = { promise: ctx.ai[method](params, onChunk) };
       reply.promise.catch(() => {});
     });
     return reply.promise;
@@ -772,6 +772,7 @@ function createLegacyProfileContext(ctx) {
     },
     models() { return request('models'); },
     chat(params) { return request('chat', params); },
+    chatStream(params, onChunk) { return request('chatStream', params, onChunk); },
     async balance(options) {
       const profile = active(await load());
       const saved = profile && balances.get(profile.profileId);
@@ -836,6 +837,14 @@ function createProfileContext(ctx) {
       return (await choose()) === 'host' ? host.ai.balance(options) : legacy.ai.balance(options);
     }
   };
+  if (typeof ctx.ai.chatStream === 'function') {
+    ai.chatStream = async (params, onChunk) => (await choose()) === 'host'
+      ? ctx.ai.chatStream(params, onChunk)
+      : legacy.ai.chatStream(params, onChunk);
+  }
+  if (typeof ctx.ai.cancel === 'function') {
+    ai.cancel = (streamId) => ctx.ai.cancel(streamId);
+  }
   return Object.assign({}, ctx, { ai });
 }
 

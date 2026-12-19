@@ -1,5 +1,8 @@
 # LexiNote 插件生态 RFC 与工程记录
 
+> [!NOTE]
+> **架构演进说明（2.0.x / 2.1）：** `implementation/` 下的历史工程记录对应早期基于 `LexiPluginRuntime.ets` 的实验分支；当前主线（HarmonyOS `entry/src/main/ets/plugin/` 与 macOS `Sources/LexiNoteMac/Core/Plugins/`）已收敛为双端统一的新插件宿主与 52 项封闭 RPC 契约（见 `packages/plugin-contracts/src/types.ts` 与 `docs/plugin-api-reference.md`）。本目录作为历史设计依据与演进参考保留归档。
+
 **最高架构依据：** [`third-party-plugin-ecosystem-rfc.md`](./third-party-plugin-ecosystem-rfc.md)（LEXI-RFC-PLUGIN-001 v1.0.0，审查基线 commit `c1863ff`）。
 
 RFC 描述**目标架构**，不代表已实现。实现状态一律以 `implementation/` 下的记录和实际测试为准，状态词汇：

@@ -78,8 +78,8 @@ git switch HarmonyOS   # 或 git switch macOS
 | 平台 / 产物 | 版本 / 渠道 | 要求与签名说明 | 下载入口 |
 | :--- | :--- | :--- | :--- |
 | **HarmonyOS 正式版** | 华为应用市场 | HarmonyOS NEXT 原生应用，推荐直接从应用市场安装与更新 | [前往华为应用市场 ↗](https://appgallery.huawei.com/app/detail?id=com.lovexjy.lexinote&channelId=SHARE&source=appshare) |
-| **macOS (ARM64 DMG)** | `v2.0.2-macos` | Apple Silicon，要求 macOS 14+；Ad-hoc 本地签名，未做 Apple 公证 | [LexiNote 2.0.2 (macOS)](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.2-macos) |
-| **HarmonyOS (HAP)** | `v2.0.1` | Release 模式**未签名** HAP，侧载安装前需使用个人签名工具签名 | [LexiNote 2.0.1](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.1) |
+| **macOS (ARM64 DMG)** | `v2.1.0` | Apple Silicon，要求 macOS 14+；Ad-hoc 本地签名，未做 Apple 公证 | [LexiNote 2.1.0](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.1.0) |
+| **HarmonyOS (HAP)** | `v2.1.0` | Release 模式**未签名** HAP，侧载安装前需使用个人签名工具签名 | [LexiNote 2.1.0](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.1.0) |
 | **文件校验** | 各 Release | 每个版本均随附 `SHA256SUMS.txt` 用于核对安装包完整性 | 见对应 Release 页面 |
 
 > 各平台在系统能力集成与界面细节上存在差异，使用前请结合对应平台说明阅读。
@@ -88,9 +88,9 @@ git switch HarmonyOS   # 或 git switch macOS
 
 ## Harness 智能体插件
 
-- **下载与安装**：获取 [Harness 插件 ZIP](https://github.com/peryixing-lab/LexiNote/releases/download/v2.0.1/harness-lexinote-harness.zip)，在应用「设置 → 插件」中从本地导入并按需逐项授权。
-- **源码与版本状态**：`main` 分支中插件源码位于 [plugins/harness](plugins/harness)（当前版本 **`1.6.0`**；上方 Release 压缩包仍指向已发布的 **`1.5.0`** 归档）。
-- **核心能力与数据隔离**：插件提供多模型配置、会话与历史记录管理；API Key 由支持此能力的宿主按插件隔离保存，插件本身无法读回密钥。宿主本地沙箱中的密钥未做额外加密，且插件宿主仍处于实验阶段——**请仅安装来源可信或经过代码审查的插件**。
+- **下载与安装**：获取 [Harness 插件 ZIP](https://github.com/peryixing-lab/LexiNote/releases/download/v2.1.0/harness-lexinote-harness.zip)，在应用「设置 → 插件」中从本地导入并按需逐项授权。
+- **源码与版本状态**：`main` 分支中插件源码位于 [plugins/harness](plugins/harness)（当前版本 **`2.0.0`**，已同步发布至 `v2.1.0` Release，支持流式输出、真中止、思考强度、多模态识图、知识库自定义技能、`/` 斜杠面板、语义检索与选区行内改写）。
+- **核心能力与数据隔离**：插件提供多模型配置、会话与历史记录管理；API Key 由支持此能力的宿主按插件隔离保存，插件本身无法读回密钥。宿主对 API Key 提供加密隔离存储（HarmonyOS 优先使用 Asset Store Kit 硬件安全存储，macOS 使用 AES-256-GCM 密文落盘 + Keychain 主密钥）；插件宿主仍处于实验阶段——**请仅安装来源可信或经过代码审查的插件**。
 - **文档与宿主运行时**：插件构建与测试说明见 [Harness 说明](plugins/harness/README.md)；插件 SDK、契约与宿主运行时源码位于 [HarmonyOS 分支的 packages/](https://github.com/peryixing-lab/LexiNote/tree/HarmonyOS/packages)。
 - **技术借鉴**：Harness 架构借鉴了 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 与 [dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage) 项目。
 
@@ -102,6 +102,8 @@ git switch HarmonyOS   # 或 git switch macOS
 
 | 文档 / 目录 | 说明 |
 | :--- | :--- |
+| [v2.1.0 发布说明](docs/RELEASE_NOTES_2.1.0.md) | 2.1.0 完整更新内容与双端对齐概览 |
+| [v2.1.0 应用商店更新说明](docs/APP_STORE_UPDATE_2.1.0.md) | 华为应用市场精简版 / 完整版更新文案 |
 | [分支布局与协作方式](docs/BRANCHES.md) | 多平台分支结构说明与日常开发切换规范 |
 | [各平台 PR 规范与模板](docs/PR_GUIDELINES.md) | 跨平台分支提交 PR 的检查项与模板要求 |
 | [HarmonyOS 平台说明](docs/HarmonyOS.md) | 鸿蒙端功能范围、目录约束与构建说明 |
@@ -110,7 +112,7 @@ git switch HarmonyOS   # 或 git switch macOS
 | [插件 API 参考](docs/plugin-api-reference.md) · [插件安全说明](docs/plugin-security.md) | 宿主开放能力接口与权限隔离安全边界 |
 | [Obsidian 兼容范围](docs/obsidian-compatibility.md) | 语法与知识库特性兼容清单 |
 | [贡献指南](CONTRIBUTING.md) · [架构提案与实施文档](rfcs/README.md) | 参与贡献流程与重大变更 RFC 记录 |
-| [plugins/harness](plugins/harness) | 知萤 Harness 智能体插件源码（`1.6.0`） |
+| [plugins/harness](plugins/harness) | 知萤 Harness 智能体插件源码（`2.0.0`） |
 
 ---
 

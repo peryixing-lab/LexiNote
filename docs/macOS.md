@@ -32,17 +32,17 @@ cd LexiNote
 | --- | --- |
 | 桌面工作区 | 52pt 标题栏、56pt 图标栏、可拖动侧栏、标签页、右侧检查器、40pt 状态栏 |
 | 弹窗 | 设置与回收站为原生模态弹窗，不占用标签页；关闭后回到原文档 |
-| 写作 | 源码编辑、实时渲染预览、阅读视图；标题 / 标签 / 字符数与自动保存 |
-| Markdown | 标题、段落、列表、待办、引用、`[!NOTE]` 等标注、代码块与语言高亮、表格、图片、分隔线、`$…$` / `$$…$$` 公式 |
+| 写作 | 块级所见即所得（WYSIWYG）实时编辑、`/` 斜杠快捷插入面板、源码编辑、阅读视图；版本历史与差异对比、自动保存与 WAL 崩溃恢复 |
+| Markdown | 标题、段落、列表、待办、引用、`[!NOTE]` 等标注、代码块与语言高亮、表格、图片、分隔线、内置离线 KaTeX/MathJax 公式、离线 Mermaid 图表（流程图/时序图/饼图/导图/状态图，含 PDF 矢量内嵌）、脚注 `[^id]` 与循环保护嵌入 `![[笔记#标题]]` |
 | 知识连接 | `[[双向链接]]`、出链、反向链接、未创建链接、可点击大纲、笔记属性 |
-| 检索 | 侧栏即时过滤、`tag:` / `type:` / `notebook:` / `path:` 语法、快速切换与新建 |
-| 命令 | 56 条可执行命令的 ⌘K 命令面板；格式、视图、外观与文件操作菜单 |
-| 可视化 | 力导向关系图谱、可编辑思维导图、可拖动卡片白板 |
-| 组织 | 知识库 / 笔记本 / 标签 / 收藏 / 置顶 / 回收站 / 模板 / 每日笔记 |
+| 检索 | CJK 二元分词 + BM25 倒排索引、`⇧⌘F` 跨笔记全局查找替换（支持正则与自动版本快照）、`NaturalLanguage` + TF-IDF 持久化语义检索（侧栏一键切换本机语义模式）、`tag:` / `type:` / `notebook:` / `path:` 语法 |
+| 命令 | 58 条可执行命令的 ⌘K 命令面板；格式、视图、外观与文件操作菜单 |
+| 可视化 | 力导向关系图谱（支持 1/2 跳 Ego 子图、笔记本筛选与 SVG 导出）、可编辑思维导图（SVG 导出）、可拖动卡片白板（Obsidian JSON Canvas 1.0 `.canvas` 双向导入导出与 SVG 导出） |
+| 组织 | 知识库 / 笔记本 / 标签 / 收藏 / 置顶 / 回收站 / 模板 / 每日笔记 / `⇧⌘B` 工作区属性表格（Database Table + RFC-4180 CSV 导出） |
 | 外观 | 原始主题 + 鸢尾紫、玫瑰粉、暖杏橙、森林绿、晴空蓝、石墨灰；自定义背景与正文色；浅色 / 深色 / 跟随系统 |
-| 系统 | 原生菜单与快捷键、原生红绿灯、Liquid Glass（macOS 26+）、系统材质回退、在 Finder 中显示、Markdown 导入与 JSON 备份 |
-| 数据 | 标准 Markdown + YAML Frontmatter，可随时用其他编辑器打开 |
-| 插件（实验性） | ZIP 安装、逐项权限、WKWebView 隔离运行时、原生插件与 Obsidian 兼容子集 |
+| 系统 | 多窗口工作区、原生菜单与快捷键、原生红绿灯、Liquid Glass（macOS 26+）、在 Finder 中显示、外部文件夹 `FSEvents` 实时监听、Markdown/ZIP/矢量 PDF 导出与 JSON 备份 |
+| 数据与同步 | 标准 Markdown + YAML Frontmatter，支持绑定外部文件夹；内置跨端 **WebDAV 三方同步 + PBKDF2 / AES-256-GCM 端到端加密（E2EE）**（与鸿蒙版逐字节互通），同步冲突直入可视化冲突解决面板 |
+| 插件（实验性） | ZIP 安装、逐项权限、WKWebView 隔离运行时、53 项完整 RPC（含 `ai.chatStream`、`ai.cancel`、思考强度、多模态识图与 `vault.semanticSearch`）、AES-256-GCM + Keychain 加密密钥存储、运行时诊断体检卡片与 Obsidian 兼容子集 |
 
 ### 界面速览
 
@@ -100,7 +100,7 @@ open build/xcode-derived/Build/Products/Release/LexiNote.app
 ./scripts/package-dmg.sh
 ```
 
-产物为 `build/LexiNote-2.0.2-arm64.dmg`。当前仅支持 Apple Silicon；ad-hoc 签名，未做 Apple 公证。
+产物为 `build/LexiNote-2.1.0-arm64.dmg`。当前仅支持 Apple Silicon；ad-hoc 签名，未做 Apple 公证。
 
 ## 快捷键
 
@@ -110,9 +110,10 @@ open build/xcode-derived/Build/Products/Release/LexiNote.app
 | 新建笔记 | ⌘N | 新建快速笔记 | ⇧⌘N |
 | 保存 | ⌘S | 今日笔记 | ⌘D |
 | 从模板新建 | ⇧⌘T | 阅读视图 | ⌘E |
-| 查找 | ⌘F | 关闭标签 | ⌘W |
+| 查找 | ⌘F | 全局查找替换 | ⇧⌘F |
 | 侧边栏 | ⌃⌘S | 检查器 | ⌥⌘S |
-| 关系图谱 | ⌘G | 在 Finder 中显示 | ⇧⌘R |
+| 关系图谱 | ⌘G | 工作区属性表格 | ⇧⌘B |
+| 关闭标签 | ⌘W | 在 Finder 中显示 | ⇧⌘R |
 | 导出 Markdown | ⇧⌘E | 导入 Markdown | ⌘O |
 | 加粗 / 倾斜 | ⌘B / ⌘I | 高亮 | ⇧⌘H |
 | 设置 | ⌘, | 上一个 / 下一个标签 | ⌃⇧[ / ⌃⇧] |
@@ -156,7 +157,7 @@ LEXINOTE_STORE="$HOME/Documents/LexiNote" ./build/LexiNote.app/Contents/MacOS/Le
 
 自检会使用 `build/selftest-vault`，不会接触你的真实知识库。
 
-自检包含 Harness 1.5.0 与 Obsidian 兼容插件。运行前从 [Release](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.0.1) 下载 Harness ZIP，或使用 main 分支的 `plugins/harness/` 自行构建，将 ZIP 放入本工程的 `tests/fixtures/harness-lexinote-harness.zip`。也可通过 `LEXINOTE_HARNESS_ZIP` 指定测试包的绝对路径。
+自检包含 Harness 2.0.0 与 Obsidian 兼容插件。运行前从 [v2.1.0 Release](https://github.com/peryixing-lab/LexiNote/releases/tag/v2.1.0) 下载 Harness ZIP，或使用 main 分支的 `plugins/harness/` 自行构建，将 ZIP 放入本工程的 `tests/fixtures/harness-lexinote-harness.zip`。也可通过 `LEXINOTE_HARNESS_ZIP` 指定测试包的绝对路径。
 
 ## 项目结构
 
@@ -187,13 +188,14 @@ scripts/         构建、运行、自检、截图
 
 | 项 | HarmonyOS 版 | macOS 版 |
 | --- | --- | --- |
-| 实时预览 | 点击块内联编辑 | 整页渲染预览；悬停段落点「编辑」跳到源码对应行，源码模式完整编辑 |
-| 公式 | 内置 KaTeX 离线排版 | 原生 Unicode/衬线近似渲染，覆盖常见希腊字母、分式、根号、上下标、矩阵；复杂公式保留源码 |
-| 语音 | 离线语音识别 | 「语音记录」打开速记面板，可配合 macOS 系统听写使用 |
-| 插件 | 原生插件宿主 + Obsidian 兼容层 | 实验性 WKWebView 插件宿主、ZIP 安装与逐项授权；兼容范围以实际测试为准 |
+| 实时预览 | 块级所见即所得（WYSIWYG）内联编辑 | 块级所见即所得（WYSIWYG）内联编辑，支持源码切换 |
+| 公式 | 内置 KaTeX 离线排版 | 内置 KaTeX + MathJax SVG 离线排版，复杂公式无损渲染 |
+| 语音 | 离线语音识别与笔记朗读 | 「语音记录」打开速记面板，可配合 macOS 系统听写使用 |
+| 插件 | 原生插件宿主 + Obsidian 兼容层（Asset Store 密钥加密 + AI 流式） | WKWebView 插件宿主（52 项 RPC 对齐 + AES-GCM/Keychain 密钥加密 + AI 流式） |
 | 生态联动 | 词萤 / 集萤 / 分享剪藏 / 卡片 | 未移植 |
-| 多窗口 | 文档窗口、分屏、标签组 | 单主窗口 + 标签页；设置与回收站为模态弹窗 |
-| 导出 | Markdown / JSON / PDF | Markdown / JSON 备份；PDF 未移植 |
+| 多窗口 | 文档窗口、分屏、标签组 | 多窗口工作区 + 标签页 + 并发冲突保护（单窗内分屏规划中） |
+| 导出 | Markdown / JSON / 矢量 A4 PDF | Markdown / ZIP / JSON 备份 / 矢量 A4 PDF（含离线公式） |
+| 外部目录 | 持久化文件夹授权 | 支持绑定外部文件夹 + `FSEvents` 实时增量监听与冲突保护 |
 | 语言 | 中 / 英 | 简体中文 |
 | 材质 | HDS 沉浸光感 | 纯色分层 + Liquid Glass（macOS 26+）+ 系统材质回退 |
 

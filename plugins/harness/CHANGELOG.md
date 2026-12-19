@@ -1,3 +1,19 @@
+# Harness 2.0.0
+
+- **自定义知识库技能（Custom Vault Skills）**：自动发现知识库 `Skills/*.md`、`技能/*.md`、`_skills/*.md` 下的 Markdown 技能文件（支持 YAML frontmatter `name`/`description`/`whenToUse` 及覆盖同名内置技能），同步注入系统提示词、`skill` 工具与 `/` 斜杠菜单。
+- **`/` 斜杠命令与技能面板**：在输入框键入 `/` 即可唤出键盘/鼠标可选的技能与快捷命令面板（`/polish`、`/summarize`、`/translate`、`/explain`、`/semantic`、`/new` 及全部知识库自定义技能）。
+- **思考强度选择器（Reasoning Effort）**：工具栏新增「思考: 默认 / 关 / 低 / 中 / 高」切换器，按服务商协议自动映射至 OpenAI `reasoning_effort`、Anthropic `thinking.budget_tokens`、Qwen `enable_thinking`、DeepSeek/GLM `thinking` 与 OpenRouter `reasoning`。
+- **多模态识图（Vision）**：支持点击附加图片或直接 `Cmd/Ctrl+V` 粘贴剪贴板图片（单条最多 4 张，大图自动压缩），适配 OpenAI `image_url` 与 Anthropic `image` 协议；会话持久化自动剥离 base64 仅保留图片名，不占用 128 KiB 存储配额。
+- **语义检索工具（`semantic_search_notes`）**：优先调用宿主 `vault.semanticSearch` 进行自然语言主题/概念 RAG 检索，旧版宿主自动回退关键词检索。
+- **编辑器选区行内 AI 命令**：新增 5 条宿主命令（润色 / 总结 / 翻译 / 解释 / 针对选区提问），可直接在命令面板中触发并生成可撤销的选区改写 Diff 卡片。
+
+# Harness 1.7.0
+
+- 接入全链路流式输出（`ai.chatStream`）：实时流式渲染回答正文与折叠思考过程，自动兼容仅支持 `ai.chat` 的旧版本宿主。
+- 支持真中止（`ai.cancel`）：点击“停止”立即通知宿主中止在途 HTTP 模型请求，并保留已流式输出的半截内容，不再空等完整响应或白耗 Token。
+- 新增回复级 Token 用量展示（`↑输入 · ↓输出 tokens`）。
+- 清单目标平台补全 `["harmonyos", "macos"]`，并修正内置技能文案与 1.6+ 直接写入+一键撤销语义保持一致。
+
 # Harness 1.6.0
 
 - 支持三种上下文范围解析：**当前笔记**（优先读取活动编辑器含未保存内容，退回已保存全文）、**选中内容**（提取 UTF-16 选区偏移、精确行号 `#L起-L终` 与前后文）、**指定笔记**（最多 12 篇笔记，自动按预算裁剪）；默认保持极简无阻拦对话栏，按需开启作用域栏或由智能体主动调用工具探索工作区。

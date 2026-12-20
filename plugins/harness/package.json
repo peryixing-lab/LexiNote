@@ -2,7 +2,7 @@
   "name": "lexinote-harness",
   "version": "2.0.0",
   "private": true,
-  "license": "GPL-3.0",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": {
     "build": "node build.cjs",
     "build:check": "node build.cjs --check",

@@ -16,7 +16,7 @@
   <a href="https://appgallery.huawei.com/app/detail?id=com.lovexjy.lexinote&channelId=SHARE&source=appshare"><img src="https://img.shields.io/badge/AppGallery-%E5%8D%8E%E4%B8%BA%E5%BA%94%E7%94%A8%E5%B8%82%E5%9C%BA-CF0A2C?style=flat-square" alt="华为应用市场" /></a>
   <a href="https://github.com/peryixing-lab/LexiNote/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/LexiNote?style=flat-square&label=macOS%20Release&color=6D28D9" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Platform-HarmonyOS%20%C2%B7%20macOS%20Apple%20Silicon-111111?style=flat-square" alt="HarmonyOS and macOS" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square" alt="GPL-3.0 License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue.svg?style=flat-square" alt="MITNC-1.0" /></a>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
   <a href="#安装与使用">安装与使用</a> ·
   <a href="#harness-智能体插件">Harness 插件</a> ·
   <a href="#项目结构与文档">项目结构</a> ·
-  <a href="#开源协议与致谢">开源协议</a>
+  <a href="#许可协议与致谢">许可协议</a>
 </p>
 
 ---
@@ -116,7 +116,8 @@ git switch HarmonyOS   # 或 git switch macOS
 
 ---
 
-## 开源协议与致谢
+## 许可协议与致谢
 
-- 本项目采用 [GNU GPL v3.0](LICENSE) 开源协议，完整第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 默认分支的 Harness 插件及其他自有内容采用 [MITNC-1.0](LICENSE)。[联合编写的文档、RFC 和 .gitignore](THIRD_PARTY_NOTICES.md#license-scope) 保留 [GPL-3.0](LICENSES/GPL-3.0.txt)。应用源码以 HarmonyOS 和 macOS 分支各自的许可为准。
+- 该许可不向 Anthropic 及第 2 条列明的其他主体授予权利。再分发时须保留版权声明、许可声明和第 2 条。
 - 特别感谢 [ZhangJing-gugugaga](https://github.com/ZhangJing-gugugaga) 对插件兼容性的贡献，以及所有项目和社区贡献者。

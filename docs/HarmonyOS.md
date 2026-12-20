@@ -164,7 +164,7 @@ build-profile.example.json5  不含本地签名的构建配置模板
 
 ## 许可证
 
-本项目采用 [GNU General Public License v3.0](../LICENSE)。
+本项目采用 [GNU General Public License v3.0](https://github.com/peryixing-lab/LexiNote/blob/HarmonyOS/LICENSE)。
 
 ## 平台 PR 规范
 

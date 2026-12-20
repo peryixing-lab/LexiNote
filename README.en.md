@@ -16,7 +16,7 @@
   <a href="https://appgallery.huawei.com/app/detail?id=com.lovexjy.lexinote&channelId=SHARE&source=appshare"><img src="https://img.shields.io/badge/AppGallery-Huawei%20AppGallery-CF0A2C?style=flat-square" alt="Huawei AppGallery" /></a>
   <a href="https://github.com/peryixing-lab/LexiNote/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/LexiNote?style=flat-square&label=macOS%20Release&color=6D28D9" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Platform-HarmonyOS%20%C2%B7%20macOS%20Apple%20Silicon-111111?style=flat-square" alt="HarmonyOS and macOS" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square" alt="GPL-3.0 License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue.svg?style=flat-square" alt="MITNC-1.0" /></a>
 </p>
 
 <p align="center">
@@ -118,5 +118,6 @@ The HarmonyOS edition can be installed directly via Huawei AppGallery, while mac
 
 ## License and Acknowledgments
 
-- Licensed under [GNU GPL v3.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full third-party component notices.
+- Original work on `main`, including Harness, is licensed under [MITNC-1.0](LICENSE). [Collaborative documents, RFCs and .gitignore](THIRD_PARTY_NOTICES.md#license-scope) retain [GPL-3.0](LICENSES/GPL-3.0.txt). The HarmonyOS and macOS branches carry their own application licenses.
+- The license excludes Anthropic and the other parties defined in Section 2. Redistributors must retain the copyright and permission notices and Section 2.
 - Special thanks to [ZhangJing-gugugaga](https://github.com/ZhangJing-gugugaga) for contributions to plugin compatibility, as well as all project and community contributors.

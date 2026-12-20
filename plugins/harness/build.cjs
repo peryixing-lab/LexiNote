@@ -68,6 +68,8 @@ function buildBundle() {
   chunks.push(' *');
   chunks.push(' * The host loader provides exactly one module: @lexinote/sdk.');
   chunks.push(' */');
+  const license = fs.readFileSync(path.join(HERE, 'LICENSE'), 'utf8');
+  chunks.push(`/*\n${license}*/`);
   chunks.push('(function () {');
   chunks.push("  'use strict';");
   chunks.push('  var __modules = Object.create(null);');

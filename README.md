@@ -165,4 +165,4 @@ build-profile.example.json5  不含本地签名的构建配置模板
 
 ## 许可证
 
-本项目采用 [GNU General Public License v3.0](LICENSE)。
+知萤 HarmonyOS 版的原创内容采用 [MITNC-1.0](LICENSE)。[含外部贡献的 24 个文件](THIRD_PARTY_NOTICES.md#license-scope) 保留 GPL-3.0，第三方组件沿用各自的许可。

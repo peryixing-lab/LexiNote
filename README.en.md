@@ -133,4 +133,4 @@ Thanks to [ZhangJing-gugugaga](https://github.com/ZhangJing-gugugaga) for contri
 
 ## License
 
-Licensed under [GNU General Public License v3.0](LICENSE).
+Original work on the HarmonyOS branch is licensed under [MITNC-1.0](LICENSE). The [24 files with external contributions](THIRD_PARTY_NOTICES.md#license-scope) remain under GPL-3.0. Third-party components retain their own licenses.

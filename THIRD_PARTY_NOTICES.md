@@ -1,6 +1,39 @@
 # Third-party notices
 
-LexiNote's own source is licensed under GPL-3.0; third-party components retain their respective licenses. This file describes the checked-in runtime bundles and test fixtures, rather than claiming that every development dependency is shipped in the app.
+## License scope
+
+[MITNC-1.0](LICENSE) covers original LexiNote code and content on this branch, including the four @lexinote packages. Third-party components retain their respective licenses.
+
+The following files include contributions by [ZhangJing-gugugaga](https://github.com/peryixing-lab/LexiNote/commit/df4cedd7) and remain under [GNU GPL v3.0](LICENSES/GPL-3.0.txt) in their entirety.
+
+- `.gitignore`
+- `docs/lexinote_plugin_bridge_spec.md`
+- `docs/obsidian-compatibility.md`
+- `docs/plugin-api-reference.md`
+- `docs/plugin-development.md`
+- `docs/plugin-inspector.md`
+- `docs/plugin-manifest-v2.md`
+- `docs/plugin-marketplace.md`
+- `docs/plugin-security.md`
+- `docs/plugin-testing.md`
+- `rfcs/README.md`
+- `rfcs/implementation/ARCHITECTURE_DECISIONS.md`
+- `rfcs/implementation/BLOCKERS.md`
+- `rfcs/implementation/EXECUTION_PLAN.md`
+- `rfcs/implementation/HUMAN_QUEUE.md`
+- `rfcs/implementation/MODULE_MAP.md`
+- `rfcs/implementation/PROGRESS.md`
+- `rfcs/implementation/README.md`
+- `rfcs/implementation/RELEASE_READINESS.md`
+- `rfcs/implementation/TEST_MATRIX.md`
+- `rfcs/plugin-api-evolution-rfc.md`
+- `rfcs/plugin-review-tiers.md`
+- `rfcs/plugin-security-rfc.md`
+- `rfcs/third-party-plugin-ecosystem-rfc.md`
+
+## Application notices
+
+This file describes the checked-in runtime bundles and test fixtures, rather than claiming that every development dependency is shipped in the app.
 
 ## Runtime editor and Markdown bundles
 

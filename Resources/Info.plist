@@ -29,7 +29,7 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>GPL-3.0 · 知萤 LexiNote macOS 移植版</string>
+    <string>Copyright © 2026 peryixing-lab · MITNC-1.0</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSSupportsAutomaticTermination</key>

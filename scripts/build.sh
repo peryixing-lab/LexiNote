@@ -34,6 +34,7 @@ TMPDIR="$CACHE" xcrun swiftc \
   $SOURCES \
   -o "$APP/Contents/MacOS/LexiNote"
 
+cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$APP/Contents/Resources/plugin-runtime"

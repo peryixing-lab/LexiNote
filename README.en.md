@@ -204,7 +204,7 @@ For finer mapping and trade-offs, see [macOS Port Notes](docs/macOS-port-notes.m
 
 ## License and Acknowledgments
 
-- Inherits the original project's **GNU General Public License v3.0**, see [LICENSE](LICENSE).
+- Original work on the macOS branch is licensed under [MITNC-1.0](LICENSE). [Third-party components](THIRD_PARTY_NOTICES.md) retain their own licenses.
 - The source for **LexiNote (知萤)** (HarmonyOS / ArkTS / ArkUI) lives on the [HarmonyOS branch](https://github.com/peryixing-lab/LexiNote/tree/HarmonyOS); the macOS edition builds upon its UI and design system in accordance with repository licensing and attribution terms.
 - App icons originate from `docs/design/` in the upstream project; note content shown in screenshots is demo data used purely for documentation and is not bundled with the app.
 - Thanks to all project and community contributors. Both macOS and HarmonyOS editions are maintained and released together in this repository.
